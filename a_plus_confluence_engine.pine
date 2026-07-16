@@ -1,0 +1,1924 @@
+//@version=6
+// ─────────────────────────────────────────────────────────────────────────────
+// A+ Confluence Engine [Crypto] — v2.5.1 "Review Fixes"
+// Full version history lives in CHANGELOG.md (repo). Inline ⚠ comments mark
+// invariants that must not be changed.
+//
+// v2.5.1 changelog (from v2.5.0) — review fixes:
+//   • APPROACHING ALERT WIRED: the "Alert on APPROACHING setup" toggle was dead
+//     code in v2.5.0 — it only had an alertcondition, never an alert() call, so
+//     the dynamic-alert path never fired. Now fires on close, rising edge.
+//   • iFVG RETENTION FIXED: pruning kept the OLDEST iFVGs and deleted the
+//     newest (insertion order was inverted vs the prune direction). Now keeps
+//     the newest, matching every other zone array.
+//   • KILLZONE BOXES PER-SESSION: each session store now tracks its own box.
+//     Under the old code, overlapping enabled sessions resized each other's
+//     boxes (the "ongoing" update blindly grabbed the most recent box).
+//   • OB DETECTION DECOUPLED FROM DISPLAY: Order Blocks are now ALWAYS detected
+//     and feed the score / targets / breakers; "Show Order Blocks" only draws
+//     the boxes. Previously turning the visual off silently degraded scoring.
+//   • MTF DASHBOARD LOWER-TF GUARD: columns whose TF is below the chart TF show
+//     "n/a" — request.security to a lower TF returns one arbitrary intrabar
+//     sample and is not a valid bias read.
+//   • MSS CHoCH-ONLY FILTER (optional, group 15, default OFF): veto 3 stamped
+//     on ANY internal break (BOS included) while the docs said CHoCH. Default
+//     keeps v2.5.0 behaviour (BOS counts as continuation-MSS); turn ON to
+//     require a true reversal CHoCH.
+//   • ENTRY PICKER SIDE CHECK: the entry FVG must be on the PULLBACK side of
+//     current price (below close for longs, above for shorts). Previously a
+//     long could be assigned a resting limit ABOVE market.
+//   • OB FALLBACK GUARDED: no more raw high[offset]/low[offset] fallback that
+//     could throw beyond available history — the OB is skipped instead.
+//   • REGIME WARMUP: na ADX (warmup bars) no longer reads as "chop"/BLOCKED.
+//   • STOP-WIDTH CAP IS AN INPUT: was hardcoded 2.0×ATR inside the stop filter.
+//   • JSON v2: schema version field, at_071 / at_ote / add_ok, vetoes/boosters
+//     counts, sweep_bars_ago. ⚠ Don't mix v2.5.0 and v2.5.1 rows in one
+//     analysis — filter on "v".
+//   • Dead code removed: unused HTF tuple slots (time[3]), Trailing.barIdx.
+//
+// v2.5.0 changelog (from v2.4.2) — correctness release, NO scoring-logic changes:
+//   • LOOKAHEAD IDIOM UNIFIED: daily/weekly refs, HTF bias reads, and the MTF
+//     dashboard use lookahead_on + [1] (= last COMPLETED HTF bar) — history now
+//     matches live behaviour. ⚠ Do NOT change back to lookahead_off.
+//   • HTF ATR LEAK FIXED: HTF FVG size filter now uses the last completed HTF
+//     bar's ATR ([1]-offset) in both replay and realtime.
+//   • BREAKER STATE EXPIRY: breakers die on a full close back through them and
+//     expire sweepLookback bars after forming.
+//   • JSON ALERTS (opt-in, group 11) + candle-pattern tags (metadata only,
+//     NOT scored — promote a pattern only if the forward-test data earns it).
+//
+// Engine B (Structure + Entry + Score). Pair with TFO ICT Killzones for the
+// Time/Liquidity engine if you want both layers visible separately.
+// ─────────────────────────────────────────────────────────────────────────────
+
+indicator("A+ Confluence Engine [Crypto] v2.5.1", "A+ Engine", overlay=true,
+     max_boxes_count=500, max_lines_count=500, max_labels_count=500, max_bars_back=5000)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   CONSTANTS
+// ═════════════════════════════════════════════════════════════════════════════
+var string MODE_SCALP = "Scalp (5m exec)"
+var string MODE_DAY = "Day Trade (15m exec)"
+var string MODE_H1  = "1H (fast swing)"
+var string MODE_SW  = "Swing (4H exec)"
+var string MODE_MAN = "Manual"
+
+var string MIT_WICK   = "Wick Filled (full)"
+var string MIT_BODY   = "Body Filled (full)"
+var string MIT_WICK50 = "Wick 50% (CE)"
+var string MIT_BODY50 = "Body 50% (CE)"
+
+var int DIR_NONE =  0
+var int DIR_BULL =  1
+var int DIR_BEAR = -1
+
+var string NY_TZ = "America/New_York"
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   INPUTS
+// ═════════════════════════════════════════════════════════════════════════════
+g_mode = "1. Mode"
+modeIn = input.string(MODE_DAY, "Trading Mode", options=[MODE_SCALP, MODE_DAY, MODE_H1, MODE_SW, MODE_MAN], group=g_mode,
+     tooltip="Day = 15m execution, FVGs on 15m/1H/4H. Swing = 4H execution, FVGs on 4H/1D. Manual = use per-feature settings.")
+autoMode = input.bool(false, "Auto-select mode from chart timeframe", group=g_mode,
+     tooltip="When on, the preset follows the chart TF: ≤5m → Scalp, ≤15m → Day, ≤1H → 1H, else Swing. Overrides the dropdown above.")
+
+g_str = "2. Structure"
+showSwingStr  = input.bool(true,  "Show Swing structure (CHoCH / BOS)", group=g_str)
+showIntStr    = input.bool(true,  "Show Internal structure", group=g_str)
+swingLen      = input.int(50, "Swing length", minval=10, group=g_str)
+internalLen   = input.int(5,  "Internal length", minval=3, group=g_str)
+showStrongHL  = input.bool(true,  "Show Strong / Weak H-L", group=g_str)
+showSwingPts  = input.bool(false, "Show HH/HL/LH/LL labels", group=g_str)
+useConfFilter = input.bool(true,  "Internal confluence filter", group=g_str)
+biasMode      = input.string("Structure", "Veto-1 bias source",
+     options=["Structure","Strong daily close","Either"], group=g_str,
+     tooltip="Structure = swing CHoCH/BOS direction (default). Strong daily close = prior daily candle closed in the top/bottom third with a large body. Either = satisfy v1 if EITHER agrees.")
+strongCloseFrac    = input.float(0.33, "Strong-close: top/bottom fraction", minval=0.1, maxval=0.5, step=0.01, group=g_str)
+strongCloseAtrMult = input.float(1.0,  "Strong-close: min daily body × ATR(D)", minval=0.1, step=0.1, group=g_str)
+htfBiasMode = input.string("Off", "HTF bias filter (optional)",
+     options=["Off","4H required","1H & 4H required","1H or 4H"], group=g_str,
+     tooltip="Adds a higher-timeframe trend gate ON TOP of the chart bias. NOTE: the '1H/4H' names refer to the Day-mode preset — the actual TFs follow the mode (Scalp = 15m/1H, 1H mode = 4H/1D, Swing = 1D/1W). '4H required' = bias-HTF-2 required, etc. Off = v2.1 behaviour.")
+htfBiasEma  = input.int(50, "HTF bias EMA length", minval=10, group=g_str)
+htfBiasDead = input.float(0.25, "HTF bias neutral deadband × ATR", minval=0.0, step=0.05, group=g_str,
+     tooltip="An HTF is treated as neutral (counts as not-aligned) while price is within this many ATRs of its EMA, so HTF chop doesn't falsely gate setups.")
+
+g_ob = "3. Order Blocks"
+showOB      = input.bool(true,  "Show Order Blocks", group=g_ob,
+     tooltip="VISUAL ONLY (v2.5.1): OBs are always detected and feed the score, targets, and breakers — this toggle only draws the boxes.")
+obCount     = input.int(3, "Max OBs to show (each side)", minval=1, maxval=10, group=g_ob)
+obAtrMult   = input.float(2.0, "OB ATR filter ×", minval=0.5, step=0.1, group=g_ob)
+showBreakers = input.bool(true, "Detect Breaker Blocks (OB close-through flip)", group=g_ob,
+     tooltip="When price CLOSES through an OB it flips polarity to a breaker; the retest of that breaker is an alternate satisfier of veto 4 (tagged BRK). A wick through does NOT flip it.")
+
+g_eq = "4. EQH / EQL"
+showEqHL = input.bool(true, "Show EQH / EQL", group=g_eq)
+eqLen    = input.int(5, "Bars confirmation", minval=3, group=g_eq)
+eqThresh = input.float(0.1, "ATR threshold", minval=0.01, maxval=0.5, step=0.05, group=g_eq)
+
+g_pd = "5. Premium / Discount"
+showPD     = input.bool(true,  "Show Premium / Discount zones", group=g_pd)
+showOTE    = input.bool(false, "Highlight OTE (0.618 – 0.786)", group=g_pd,
+     tooltip="OTE side follows swing bias. Bull bias → discount-side OTE. Bear bias → premium-side OTE.")
+show071    = input.bool(false, "Mark 0.71 reaction level (FMES)", group=g_pd,
+     tooltip="Draws the 0.71 retracement on the active swing (inside the OTE band). Card flags '@0.71' when the entry FVG lands there. Display + precision tag only — does not change the score.")
+showTP1Ext = input.bool(false, "TP1 = -0.27 extension (display only)", group=g_pd,
+     tooltip="Projects a -0.27 fib extension off the impulse leg as a first-target for banking partials. Never feeds the score; TP2/Target stays the opposing pivot/OB.")
+
+g_fvg = "6. Fair Value Gaps"
+fvgChartOn  = input.bool(true,  "Chart-TF FVG", group=g_fvg)
+fvgFollowMode = input.bool(true, "HTF FVG TFs follow the mode preset", group=g_fvg,
+     tooltip="ON = the two HTF FVG layers auto-set from the Mode (e.g. Day = 1H + 4H). OFF = use the TF dropdowns below regardless of mode. Turn OFF if you want to choose the HTF FVG timeframes yourself while staying in a preset.")
+fvgHtf1On   = input.bool(true,  "HTF FVG 1",  inline="fh1", group=g_fvg)
+fvgHtf1Tf   = input.timeframe("60", "TF",   inline="fh1", group=g_fvg)
+fvgHtf2On   = input.bool(true,  "HTF FVG 2",  inline="fh2", group=g_fvg)
+fvgHtf2Tf   = input.timeframe("240", "TF",  inline="fh2", group=g_fvg,
+     tooltip="The two HTF FVG layers. These dropdowns apply when Mode = Manual, OR when 'HTF FVG TFs follow the mode preset' (above) is OFF. NOTE: these toggles are FUNCTIONAL — an OFF layer is excluded from the entry picker and FVG↔OB booster.")
+fvgMit      = input.string(MIT_WICK, "Mitigation method",
+     options=[MIT_WICK, MIT_BODY, MIT_WICK50, MIT_BODY50], group=g_fvg)
+fvgAtrMin   = input.float(0.05, "Min size × ATR", minval=0, step=0.01, group=g_fvg,
+     tooltip="Chart FVG uses chart ATR. HTF FVG uses HTF ATR.")
+fvgMaxUnmit = input.int(3, "Max unmitigated per source", minval=1, maxval=20, group=g_fvg)
+fvgMaxMit   = input.int(2, "Max mitigated per source",   minval=0, maxval=20, group=g_fvg,
+     tooltip="Mitigated FVGs freeze where they got filled and retain only this many on screen. 0 = delete on mitigation.")
+fvgShowIFVG = input.bool(false, "Spawn iFVG on mitigation", group=g_fvg)
+fvgMaxIFVG  = input.int(3, "Max iFVG per source", minval=1, maxval=10, group=g_fvg)
+
+g_kz = "7. Sessions & Killzones (NY time)"
+showKzBox = input.bool(true, "Show killzone boxes (prime windows)", group=g_kz)
+useAsia   = input.bool(true, "Asian KZ",  inline="kz1", group=g_kz)
+asianSess = input.session("2000-0000", "", inline="kz1", group=g_kz)
+useLondon = input.bool(true, "London KZ", inline="kz2", group=g_kz)
+londonSess= input.session("0200-0500", "", inline="kz2", group=g_kz)
+useNYAM   = input.bool(true, "NY AM KZ",  inline="kz3", group=g_kz)
+nyamSess  = input.session("0930-1100", "", inline="kz3", group=g_kz)
+sessTimingOn = input.bool(true, "Session-timing booster (full sessions, not just KZ)", group=g_kz,
+     tooltip="The timing booster fires if the SWEEP happened during an enabled full session below — so in-session setups outside the narrow killzone still get credit. Enable only the sessions you trade.")
+useSessNY    = input.bool(true,  "NY session",     inline="s1", group=g_kz)
+sessNY       = input.session("0800-1700", "", inline="s1", group=g_kz)
+useSessLon   = input.bool(false, "London session", inline="s2", group=g_kz)
+sessLon      = input.session("0300-1130", "", inline="s2", group=g_kz)
+useSessAsia  = input.bool(true,  "Asian session",  inline="s3", group=g_kz)
+sessAsia     = input.session("1800-0300", "", inline="s3", group=g_kz)
+
+g_btc = "8. BTC Bias Guard (hybrid)"
+btcGuardOn  = input.bool(true, "Enable BTC bias guard (ETH/SOL only)", group=g_btc,
+     tooltip="Hybrid: BTC actively opposed = hard veto; neutral = allowed; aligned = feeds the directional booster. Auto-off when charting BTC.")
+btcSymbol   = input.symbol("BINANCE:BTCUSDT", "BTC symbol", group=g_btc)
+btcBiasTF   = input.timeframe("240", "BTC bias TF (Manual mode)", group=g_btc,
+     tooltip="In Day mode this is forced to 4H, in Swing mode to 1D. Used as-is only in Manual mode.")
+btcEmaLen   = input.int(50, "BTC bias EMA length", minval=10, group=g_btc)
+btcDeadband = input.float(0.4, "BTC neutral deadband × ATR", minval=0.0, step=0.1, group=g_btc,
+     tooltip="BTC is treated as NEUTRAL (no veto, no bonus) while its price is within this many ATRs of its EMA. Stops BTC chop from vetoing good alt setups.")
+
+g_score = "9. Score & Cards"
+showSetupCard = input.bool(true, "Show Setup Card", group=g_score)
+showStatusBar = input.bool(true, "Show Status Line", group=g_score)
+cardPos       = input.string("Top Right", "Setup Card position",
+     options=["Top Right","Top Left","Middle Right","Bottom Right","Bottom Left"], group=g_score)
+cardMode      = input.string("Compact", "Setup Card detail", options=["Compact","Full"], group=g_score,
+     tooltip="Compact = the 6 essentials (verdict, entry, stop, target+R:R, add). Full = adds bar state, killzone, sweep source, and the per-booster ✓/— breakdown.")
+statusPos     = input.string("Bottom Left", "Status Line position",
+     options=["Bottom Left","Bottom Center","Bottom Right","Top Left","Top Center"], group=g_score)
+sweepLookback = input.int(20, "Score: sweep-lookback bars", minval=5, maxval=100, group=g_score)
+sweepWickAtr  = input.float(0.1, "Score: min sweep wick × ATR", minval=0, step=0.05, group=g_score)
+rrTarget      = input.float(2.0, "R:R filter — Manual mode", minval=1.0, step=0.5, group=g_score,
+     tooltip="Minimum R:R to mark a setup TAKE-able. Day mode forces 2.0, Swing forces 3.0; this value is used only in Manual mode. R:R is a FILTER now, not a score point.")
+stopMaxAtr    = input.float(2.0, "Stop filter: max stop width × ATR", minval=0.5, step=0.25, group=g_score,
+     tooltip="A stop wider than this many ATRs fails the stop filter and the setup shows no-trade(stop). Was hardcoded at 2.0 before v2.5.1.")
+stackTier     = input.int(7, "Stack/add: min grade-score to allow adds (max 7)", minval=5, maxval=7, group=g_score,
+     tooltip="Card prints ✓ ADD only at/above this score AND while price is still in the favorable half. 7 = A++ only, 6 = A+ or better.")
+
+g_vis = "10. Visuals"
+bullCol     = input.color(#089981, "Bullish (structure/EQ/HL)",  inline="cv1", group=g_vis)
+bearCol     = input.color(#f23645, "Bearish",  inline="cv1", group=g_vis)
+mitColor    = input.color(#878b94, "Mitigated", group=g_vis)
+boxAlpha    = input.int(85, "Box transparency", minval=0, maxval=100, group=g_vis,
+     tooltip="Higher = more transparent (Pine convention). 0 = opaque, 100 = invisible.")
+labelSizeIn = input.string("Small", "Label size", options=["Tiny","Small","Normal"], group=g_vis)
+
+g_col = "10b. Marking Colors (per-feature)"
+colFvgCBull = input.color(#089981, "Chart FVG  bull/bear", inline="cc1", group=g_col)
+colFvgCBear = input.color(#f23645, "", inline="cc1", group=g_col)
+colFvgHBull = input.color(#2962ff, "HTF FVG 1  bull/bear", inline="cc2", group=g_col)
+colFvgHBear = input.color(#ff6d00, "", inline="cc2", group=g_col)
+colFvgH2Bull = input.color(#7e57c2, "HTF FVG 2  bull/bear", inline="cc2b", group=g_col)
+colFvgH2Bear = input.color(#d4a017, "", inline="cc2b", group=g_col)
+colIfvgBull = input.color(#00bcd4, "iFVG  bull/bear",      inline="cc3", group=g_col)
+colIfvgBear = input.color(#e91e63, "", inline="cc3", group=g_col)
+colObBull   = input.color(#26a69a, "Order Block  bull/bear", inline="cc4", group=g_col)
+colObBear   = input.color(#ef5350, "", inline="cc4", group=g_col)
+colBrkBull  = input.color(#66bb6a, "Breaker  bull/bear",   inline="cc5", group=g_col)
+colBrkBear  = input.color(#ab47bc, "", inline="cc5", group=g_col)
+colPrem     = input.color(#f23645, "Premium / Discount",   inline="cc6", group=g_col)
+colDisc     = input.color(#089981, "", inline="cc6", group=g_col)
+colEq       = input.color(#878b94, "Equilibrium / OTE",    inline="cc7", group=g_col)
+colOte      = input.color(#f5c542, "", inline="cc7", group=g_col)
+colKzA      = input.color(#1e88e5, "Killzone  A / L / NY",  inline="cc8", group=g_col)
+colKzL      = input.color(#ef5350, "", inline="cc8", group=g_col)
+colKzN      = input.color(#26a69a, "", inline="cc8", group=g_col)
+colPDH      = input.color(#f23645, "PDH / PDL",  inline="cc9", group=g_col)
+colPDL      = input.color(#089981, "", inline="cc9", group=g_col)
+colPWH      = input.color(#ff9800, "PWH / PWL",  inline="cc10", group=g_col)
+colPWL      = input.color(#26c6da, "", inline="cc10", group=g_col)
+colPDE      = input.color(#aab0bd, "Prev-day 50% / TP1", inline="cc11", group=g_col)
+colTP1      = input.color(#26c6da, "", inline="cc11", group=g_col)
+
+g_alert = "11. Alerts"
+alertPendingOn   = input.bool(true, "Alert on PENDING setup (forming on close)", group=g_alert,
+     tooltip="Fires only on the FIRST bar a setup becomes valid.")
+alertConfirmedOn = input.bool(true, "Alert on CONFIRMED setup", group=g_alert,
+     tooltip="Fires only on the FIRST closed bar a setup becomes valid.")
+alertApproachOn  = input.bool(true, "Alert on APPROACHING setup (2 of 3 vetoes)", group=g_alert,
+     tooltip="Early heads-up when a setup is one confluence away, so you can pre-place the limit. Fires on close, rising edge.")
+alertJsonOn      = input.bool(false, "Emit JSON payload on CONFIRMED (webhook logging)", group=g_alert,
+     tooltip="Machine-readable confirmed-setup payload with the full component breakdown. Point your alert at a webhook and every fire lands in a database — this is your forward-test dataset. Usually pair with 'Alert on CONFIRMED' OFF to avoid double alerts.")
+
+g_dwr = "12. Daily / Weekly References"
+useDailyRefs = input.bool(true, "Show PDH / PDL / PWH / PWL", group=g_dwr,
+     tooltip="Previous-day and previous-week high/low. Non-repainting (prior completed candle).")
+usePrevDayEq = input.bool(true, "Prior-day 50% equilibrium line", group=g_dwr)
+dailySweepOn = input.bool(true, "Daily/weekly levels satisfy the sweep (veto 3)", group=g_dwr,
+     tooltip="Lets veto 3 fire when price wicks beyond PDH/PDL/PWH/PWL and closes back inside — not only intraday session pivots.")
+
+g_smt = "13. SMT Divergence"
+smtOn     = input.bool(true, "Enable SMT divergence booster", group=g_smt,
+     tooltip="Adds +1 to the DIRECTIONAL booster when a recent divergence vs a correlated asset agrees with the setup direction. Score is fixed /7; turning this OFF just removes SMT as one of the two ways that booster can be earned (BTC-aligned is the other).")
+smtSymbol = input.symbol("BINANCE:BTCUSDT", "Correlated symbol", group=g_smt,
+     tooltip="Compare THIS chart to this asset. Default BTC (for ETH/SOL). If you chart BTC, point this at ETH/SOL instead — a symbol cannot diverge against itself, and with the BTC guard auto-off the directional booster would otherwise be unearnable.")
+smtLen    = input.int(20, "SMT window (bars)", minval=5, group=g_smt,
+     tooltip="Rolling window for the new-extreme comparison. Larger = swing SMT, smaller = intraday SMT.")
+
+g_dash = "14. MTF Dashboard"
+showMtf  = input.bool(true, "Show MTF Dashboard", group=g_dash)
+mtfPos   = input.string("Middle Right", "Dashboard position",
+     options=["Top Right","Top Left","Middle Right","Middle Left","Bottom Right","Bottom Left"], group=g_dash)
+dashEma  = input.int(50, "Dashboard bias EMA length", minval=5, group=g_dash)
+dashLen  = input.int(20, "Dashboard range/pullback window", minval=5, group=g_dash,
+     tooltip="A TF is flagged 'watch' when its bias is up and price is in the lower (discount) half of this range — or down and in the upper half. A heads-up that a pullback setup may be forming.")
+dashTf1  = input.timeframe("5",   "TF 1", inline="dt", group=g_dash)
+dashTf2  = input.timeframe("15",  "TF 2", inline="dt", group=g_dash)
+dashTf3  = input.timeframe("60",  "TF 3", inline="dt", group=g_dash)
+dashTf4  = input.timeframe("240", "TF 4", inline="dt", group=g_dash,
+     tooltip="Columns whose TF is BELOW the chart TF show 'n/a' — a lower-TF security read returns one arbitrary intrabar sample and is not a valid bias.")
+
+g_filt = "15. Fakeout Filters (optional, default OFF)"
+dispOn      = input.bool(false, "Displacement-confirmed MSS", group=g_filt,
+     tooltip="The CHoCH/breaker break candle must have a body > N×ATR — filters weak close-throughs that are often fakeouts.")
+dispBodyAtr = input.float(1.0, "  Min MSS body × ATR", minval=0.1, step=0.1, group=g_filt)
+regimeOn    = input.bool(false, "Regime filter (no-chop, ADX)", group=g_filt,
+     tooltip="Suppresses setups while ADX is below the threshold (ranging market). Fakeouts cluster in chop. ADX warmup bars (no value yet) do NOT block.")
+adxLen      = input.int(14, "  ADX length", minval=2, group=g_filt)
+adxMin      = input.float(20.0, "  Min ADX to trade", minval=1.0, step=1.0, group=g_filt)
+sweepRejOn  = input.bool(false, "Sweep-rejection quality", group=g_filt,
+     tooltip="The sweep candle must show a rejection wick ≥ N×body, or the sweep isn't counted.")
+rejWickMult = input.float(1.0, "  Min rejection wick ÷ body", minval=0.1, step=0.1, group=g_filt)
+mssChochOnly = input.bool(false, "MSS must be CHoCH (ignore BOS continuations)", group=g_filt,
+     tooltip="v2.5.1: veto 3 historically fired on ANY internal structure break, including continuation BOS. OFF = keep that behaviour. ON = require a true reversal CHoCH as the MSS trigger.")
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   MODE-AWARE EFFECTIVE SETTINGS
+// ═════════════════════════════════════════════════════════════════════════════
+// Auto-mode: pick the preset from the chart TF when enabled (v2.3).
+int    _chartSecs = timeframe.in_seconds()
+string _autoPick  = _chartSecs <= 300 ? MODE_SCALP : _chartSecs <= 900 ? MODE_DAY : _chartSecs <= 3600 ? MODE_H1 : MODE_SW
+string effMode    = autoMode ? _autoPick : modeIn
+
+// Two HTF layers per style (used for both FVG and the optional dual-HTF bias).
+effFvgHtf1Tf = not fvgFollowMode ? fvgHtf1Tf
+              : effMode == MODE_SCALP ? "15"
+              : effMode == MODE_DAY  ? "60"
+              : effMode == MODE_H1   ? "240"
+              : effMode == MODE_SW   ? "1D"
+              : fvgHtf1Tf
+effFvgHtf2Tf = not fvgFollowMode ? fvgHtf2Tf
+              : effMode == MODE_SCALP ? "60"
+              : effMode == MODE_DAY  ? "240"
+              : effMode == MODE_H1   ? "1D"
+              : effMode == MODE_SW   ? "1W"
+              : fvgHtf2Tf
+// v2.4.2 fix: the HTF BIAS filter has its own TFs that ALWAYS follow the
+// mode preset, so changing the FVG TF dropdowns doesn't silently move the
+// bias gate. (Manual mode still falls back to the FVG TF dropdowns by design.)
+effBiasHtf1Tf = effMode == MODE_SCALP ? "15"
+              : effMode == MODE_DAY  ? "60"
+              : effMode == MODE_H1   ? "240"
+              : effMode == MODE_SW   ? "1D"
+              : fvgHtf1Tf
+effBiasHtf2Tf = effMode == MODE_SCALP ? "60"
+              : effMode == MODE_DAY  ? "240"
+              : effMode == MODE_H1   ? "1D"
+              : effMode == MODE_SW   ? "1W"
+              : fvgHtf2Tf
+string btcBiasTFEff = effMode == MODE_SCALP ? "60"
+              : effMode == MODE_DAY  ? "240"
+              : effMode == MODE_H1   ? "240"
+              : effMode == MODE_SW   ? "1D"
+              : btcBiasTF
+float rrTargetEff = effMode == MODE_SCALP ? 1.5
+              : effMode == MODE_DAY  ? 2.0
+              : effMode == MODE_H1   ? 2.5
+              : effMode == MODE_SW   ? 3.0
+              : rrTarget
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   HELPERS
+// ═════════════════════════════════════════════════════════════════════════════
+f_lblSize(s) =>
+    switch s
+        "Tiny"   => size.tiny
+        "Normal" => size.normal
+        => size.small
+
+f_pos(s) =>
+    switch s
+        "Top Left"      => position.top_left
+        "Top Center"    => position.top_center
+        "Top Right"     => position.top_right
+        "Middle Right"  => position.middle_right
+        "Middle Left"   => position.middle_left
+        "Bottom Left"   => position.bottom_left
+        "Bottom Center" => position.bottom_center
+        "Bottom Right"  => position.bottom_right
+        => position.top_right
+
+f_tfLabel(string tf) =>
+    int s = timeframe.in_seconds(tf)
+    s < 60     ? str.tostring(s) + "s" :
+     s < 3600   ? str.tostring(s / 60) + "m" :
+     s < 86400  ? str.tostring(s / 3600) + "H" :
+     s < 604800 ? str.tostring(s / 86400) + "D" :
+                  str.tostring(s / 604800) + "W"
+
+var color C_TBL_BG = color.new(#1e222d, 5)
+var color C_TBL_FG = color.new(#d1d4dc, 0)
+
+lblSz = f_lblSize(labelSizeIn)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   TYPES
+// ═════════════════════════════════════════════════════════════════════════════
+type Pivot
+    int    bar     = 0
+    int    barTime = 0
+    float  price   = na
+    float  prev    = na
+    bool   crossed = false
+
+type Trend
+    int bias = 0
+
+type Trailing
+    float top     = na
+    float bot     = na
+    int   topTime = 0
+    int   botTime = 0
+    int   barTime = 0
+
+type OB
+    float top    = na
+    float bot    = na
+    int   bar    = 0
+    int   bias   = 0
+    bool  active = false
+    bool  broken = false
+    box   bx     = na
+
+type FVGZone
+    bool   isBull    = false
+    float  top       = na
+    float  bot       = na
+    float  mid       = na
+    int    leftBar   = 0
+    bool   mitigated = false
+    bool   isIFVG    = false
+    box    bx        = na
+    line   lnMid     = na
+    label  lbl       = na
+    string tfLabel   = ""
+    string source    = ""
+
+type SessionStore
+    string name      = ""
+    float  curHi     = na
+    float  curLo     = na
+    int    openTime  = 0
+    bool   active    = false
+    array<float> compHi  = na
+    array<float> compLo  = na
+    array<int>   compEnd = na
+    box    bx        = na
+
+type ScoreState
+    int   chochBarBull = 0
+    int   chochBarBear = 0
+    float chochLvlBull = 0.0
+    float chochLvlBear = 0.0
+    bool  hasChochBull = false
+    bool  hasChochBear = false
+    bool  chochIsChochBull = false
+    bool  chochIsChochBear = false
+    int   sweepBarBull = 0
+    int   sweepBarBear = 0
+    float sweepLvlBull = 0.0
+    float sweepLvlBear = 0.0
+    bool  hasSweepBull = false
+    bool  hasSweepBear = false
+    bool  sweepKzBull  = false
+    bool  sweepKzBear  = false
+    bool  sweepSessBull = false
+    bool  sweepSessBear = false
+    bool  sweepRejBull  = false
+    bool  sweepRejBear  = false
+    bool  chochDispBull = false
+    bool  chochDispBear = false
+    string sweepSrcBull = "Session"
+    string sweepSrcBear = "Session"
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   STATE
+// ═════════════════════════════════════════════════════════════════════════════
+var Pivot swingHigh    = Pivot.new()
+var Pivot swingLow     = Pivot.new()
+var Pivot internalHigh = Pivot.new()
+var Pivot internalLow  = Pivot.new()
+var Pivot eqHighPiv    = Pivot.new()
+var Pivot eqLowPiv     = Pivot.new()
+var Trend swingTrend   = Trend.new()
+var Trend internalTrend= Trend.new()
+var Trailing trail     = Trailing.new()
+var ScoreState scoreSt = ScoreState.new()
+
+var array<float> parsedHighs = array.new<float>()
+var array<float> parsedLows  = array.new<float>()
+var array<int>   parsedTimes = array.new<int>()
+
+var array<OB> bullOBs = array.new<OB>()
+var array<OB> bearOBs = array.new<OB>()
+
+var array<FVGZone> fvgChart = array.new<FVGZone>()
+var array<FVGZone> fvgHtf1  = array.new<FVGZone>()
+var array<FVGZone> fvgHtf2  = array.new<FVGZone>()
+var array<FVGZone> ifvgAll  = array.new<FVGZone>()
+
+var SessionStore ssAsia   = SessionStore.new("Asian",  na, na, 0, false,
+     array.new<float>(), array.new<float>(), array.new<int>())
+var SessionStore ssLondon = SessionStore.new("London", na, na, 0, false,
+     array.new<float>(), array.new<float>(), array.new<int>())
+var SessionStore ssNYAM   = SessionStore.new("NY AM",  na, na, 0, false,
+     array.new<float>(), array.new<float>(), array.new<int>())
+var array<box> kzBoxes = array.new<box>()
+
+var line  trailTopLn   = na
+var line  trailBotLn   = na
+var label trailTopLbl  = na
+var label trailBotLbl  = na
+var box   premiumBox     = na
+var box   discountBox    = na
+var box   equilibriumBox = na
+var box   oteBox         = na
+
+// Breaker-block state (v1.5) — a broken OB flipped into a breaker, plus retest
+var bool  brkBullActive   = false
+var float brkBullTop      = na
+var float brkBullBot      = na
+var int   brkBullBar      = 0
+var bool  brkBullRetested = false
+var bool  brkBullDisp     = false
+var bool  brkBearActive   = false
+var float brkBearTop      = na
+var float brkBearBot      = na
+var int   brkBearBar      = 0
+var bool  brkBearRetested = false
+var bool  brkBearDisp     = false
+
+// SMT divergence stamps (v1.7)
+var int  smtBarBull  = 0
+var bool smtFlagBull = false
+var int  smtBarBear  = 0
+var bool smtFlagBear = false
+
+// Daily / weekly reference drawing objects (v1.5)
+var line  lnPDH = na
+var line  lnPDL = na
+var line  lnPWH = na
+var line  lnPWL = na
+var line  lnPDE = na
+var line  ln071 = na
+var line  lnTP1 = na
+var label lbPDH = na
+var label lbPDL = na
+var label lbPWH = na
+var label lbPWL = na
+var label lbPDE = na
+var label lb071 = na
+var label lbTP1 = na
+
+atrFast = ta.atr(14)
+atrSlow = ta.atr(200)
+
+highVolBar = (high - low) >= obAtrMult * atrSlow
+parsedHigh = highVolBar ? low : high
+parsedLow  = highVolBar ? high : low
+parsedHighs.push(parsedHigh)
+parsedLows.push(parsedLow)
+parsedTimes.push(time)
+// v2.4.2 fix: cap the parsed arrays so they don't grow unbounded on long
+// histories. Front-pruning is safe: OB lookups index from the END (last
+// element = current bar). MAX_PARSED is well beyond any swing lookback.
+var int MAX_PARSED = 5000
+while parsedHighs.size() > MAX_PARSED
+    parsedHighs.shift()
+    parsedLows.shift()
+    parsedTimes.shift()
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   PRECOMPUTED ta.* BOOLEANS
+// ═════════════════════════════════════════════════════════════════════════════
+xover_swingH  = ta.crossover (close, swingHigh.price)
+xunder_swingL = ta.crossunder(close, swingLow.price)
+xover_intH    = ta.crossover (close, internalHigh.price)
+xunder_intL   = ta.crossunder(close, internalLow.price)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   STRUCTURE
+// ═════════════════════════════════════════════════════════════════════════════
+f_leg(int size) =>
+    var int curLeg = 0
+    newHigh = high[size] > ta.highest(size)
+    newLow  = low[size]  < ta.lowest(size)
+    if newHigh
+        curLeg := 0
+    else if newLow
+        curLeg := 1
+    curLeg
+
+f_startNewLeg(int leg)   => ta.change(leg) != 0
+f_startBearLeg(int leg)  => ta.change(leg) == -1
+f_startBullLeg(int leg)  => ta.change(leg) == +1
+
+f_updatePivots(int size, bool internal) =>
+    int leg = f_leg(size)
+    bool newPivot  = f_startNewLeg(leg)
+    bool pivotLow  = f_startBullLeg(leg)
+    bool pivotHigh = f_startBearLeg(leg)
+    if newPivot
+        if pivotLow
+            Pivot p = internal ? internalLow : swingLow
+            p.prev    := p.price
+            p.price   := low[size]
+            p.bar     := bar_index - size
+            p.barTime := time[size]
+            p.crossed := false
+            if not internal
+                trail.bot     := p.price
+                trail.botTime := p.barTime
+                trail.barTime := p.barTime
+            if not internal and showSwingPts
+                txt = na(p.prev) ? "L" : (p.price < p.prev ? "LL" : "HL")
+                label.new(time[size], p.price, txt, xloc=xloc.bar_time, yloc=yloc.price,
+                     style=label.style_label_up, color=color.new(color.gray, 100),
+                     textcolor=bullCol, size=size.tiny)
+            if showEqHL and not internal
+                if not na(eqLowPiv.price) and math.abs(eqLowPiv.price - low[size]) < eqThresh * atrSlow
+                    line.new(eqLowPiv.barTime, eqLowPiv.price, time[size], low[size],
+                         xloc=xloc.bar_time, color=color.new(bullCol, 30),
+                         style=line.style_dotted, width=1)
+                    int midBar = math.round(0.5 * (eqLowPiv.bar + (bar_index - size)))
+                    label.new(midBar, low[size], "EQL", xloc=xloc.bar_index, yloc=yloc.price,
+                         style=label.style_label_up, color=color.new(color.gray, 100),
+                         textcolor=color.new(bullCol, 0), size=size.tiny)
+                eqLowPiv.prev    := eqLowPiv.price
+                eqLowPiv.price   := low[size]
+                eqLowPiv.bar     := bar_index - size
+                eqLowPiv.barTime := time[size]
+        else
+            Pivot p = internal ? internalHigh : swingHigh
+            p.prev    := p.price
+            p.price   := high[size]
+            p.bar     := bar_index - size
+            p.barTime := time[size]
+            p.crossed := false
+            if not internal
+                trail.top     := p.price
+                trail.topTime := p.barTime
+                trail.barTime := p.barTime
+            if not internal and showSwingPts
+                txt = na(p.prev) ? "H" : (p.price > p.prev ? "HH" : "LH")
+                label.new(time[size], p.price, txt, xloc=xloc.bar_time, yloc=yloc.price,
+                     style=label.style_label_down, color=color.new(color.gray, 100),
+                     textcolor=bearCol, size=size.tiny)
+            if showEqHL and not internal
+                if not na(eqHighPiv.price) and math.abs(eqHighPiv.price - high[size]) < eqThresh * atrSlow
+                    line.new(eqHighPiv.barTime, eqHighPiv.price, time[size], high[size],
+                         xloc=xloc.bar_time, color=color.new(bearCol, 30),
+                         style=line.style_dotted, width=1)
+                    int midBar = math.round(0.5 * (eqHighPiv.bar + (bar_index - size)))
+                    label.new(midBar, high[size], "EQH", xloc=xloc.bar_index, yloc=yloc.price,
+                         style=label.style_label_down, color=color.new(color.gray, 100),
+                         textcolor=color.new(bearCol, 0), size=size.tiny)
+                eqHighPiv.prev    := eqHighPiv.price
+                eqHighPiv.price   := high[size]
+                eqHighPiv.bar     := bar_index - size
+                eqHighPiv.barTime := time[size]
+
+f_displayStructure(bool internal, bool xoverH, bool xunderL, ScoreState st) =>
+    bool bullishBody = (high - math.max(close, open)) > (math.min(close, open) - low)
+    bool bearishBody = (high - math.max(close, open)) < (math.min(close, open) - low)
+    bool bullOK = internal and useConfFilter ? bullishBody : true
+    bool bearOK = internal and useConfFilter ? bearishBody : true
+
+    Pivot pH = internal ? internalHigh : swingHigh
+    Pivot pL = internal ? internalLow  : swingLow
+    Trend t  = internal ? internalTrend : swingTrend
+
+    // Bullish CHoCH / BOS
+    if not na(pH.price) and not pH.crossed and xoverH and bullOK
+        string tag = t.bias == DIR_BEAR ? "CHoCH" : "BOS"
+        pH.crossed := true
+        t.bias     := DIR_BULL
+        bool showIt = internal ? showIntStr : showSwingStr
+        if showIt and barstate.isconfirmed
+            line.new(pH.barTime, pH.price, time, pH.price, xloc=xloc.bar_time,
+                 color=color.new(bullCol, 30),
+                 style=internal ? line.style_dashed : line.style_solid, width=1)
+            int midBar = math.round(0.5 * (pH.bar + bar_index))
+            label.new(midBar, pH.price, tag, xloc=xloc.bar_index, yloc=yloc.price,
+                 style=label.style_label_down, color=color.new(color.gray, 100),
+                 textcolor=bullCol, size=internal ? size.tiny : lblSz)
+        if internal and barstate.isconfirmed
+            st.chochBarBull := bar_index
+            st.chochLvlBull := pH.price
+            st.hasChochBull := true
+            st.chochDispBull := (close - open) > dispBodyAtr * atrFast
+            st.chochIsChochBull := tag == "CHoCH"
+        // v2.5.1: OBs are ALWAYS detected (they feed score/targets/breakers);
+        // showOB only controls whether the box is drawn.
+        if not internal
+            int swingStart = math.max(0, bar_index - pH.bar)
+            float lowestParsed = na
+            int   obIdxFound   = -1
+            for i = 0 to swingStart
+                int idx = parsedLows.size() - 1 - i
+                if idx >= 0 and idx < parsedLows.size()
+                    float pl = parsedLows.get(idx)
+                    if not na(pl) and (na(lowestParsed) or pl < lowestParsed)
+                        lowestParsed := pl
+                        obIdxFound   := bar_index - i
+            if obIdxFound >= 0 and not na(lowestParsed)
+                int offsetFromNow = bar_index - obIdxFound
+                int phIdx = parsedHighs.size() - 1 - offsetFromNow
+                // v2.5.1: no raw high[offset] fallback (could exceed history) —
+                // skip the OB if the parsed value isn't available.
+                float obHi = phIdx >= 0 and phIdx < parsedHighs.size() ? parsedHighs.get(phIdx) : na
+                if not na(obHi)
+                    box bxNew = na
+                    if showOB
+                        bxNew := box.new(time[offsetFromNow], obHi, time, lowestParsed,
+                             xloc=xloc.bar_time, bgcolor=color.new(colObBull, 80),
+                             border_color=color.new(colObBull, 60),
+                             border_width=1, extend=extend.right)
+                    OB nob = OB.new(obHi, lowestParsed, obIdxFound, DIR_BULL, true, false, bxNew)
+                    bullOBs.unshift(nob)
+                    while bullOBs.size() > obCount
+                        OB old = bullOBs.pop()
+                        if not na(old.bx)
+                            old.bx.delete()
+
+    // Bearish CHoCH / BOS
+    if not na(pL.price) and not pL.crossed and xunderL and bearOK
+        string tag = t.bias == DIR_BULL ? "CHoCH" : "BOS"
+        pL.crossed := true
+        t.bias     := DIR_BEAR
+        bool showIt = internal ? showIntStr : showSwingStr
+        if showIt and barstate.isconfirmed
+            line.new(pL.barTime, pL.price, time, pL.price, xloc=xloc.bar_time,
+                 color=color.new(bearCol, 30),
+                 style=internal ? line.style_dashed : line.style_solid, width=1)
+            int midBar = math.round(0.5 * (pL.bar + bar_index))
+            label.new(midBar, pL.price, tag, xloc=xloc.bar_index, yloc=yloc.price,
+                 style=label.style_label_up, color=color.new(color.gray, 100),
+                 textcolor=bearCol, size=internal ? size.tiny : lblSz)
+        if internal and barstate.isconfirmed
+            st.chochBarBear := bar_index
+            st.chochLvlBear := pL.price
+            st.hasChochBear := true
+            st.chochDispBear := (open - close) > dispBodyAtr * atrFast
+            st.chochIsChochBear := tag == "CHoCH"
+        if not internal
+            int swingStart = math.max(0, bar_index - pL.bar)
+            float highestParsed = na
+            int   obIdxFound    = -1
+            for i = 0 to swingStart
+                int idx = parsedHighs.size() - 1 - i
+                if idx >= 0 and idx < parsedHighs.size()
+                    float ph = parsedHighs.get(idx)
+                    if not na(ph) and (na(highestParsed) or ph > highestParsed)
+                        highestParsed := ph
+                        obIdxFound    := bar_index - i
+            if obIdxFound >= 0 and not na(highestParsed)
+                int offsetFromNow = bar_index - obIdxFound
+                int plIdx = parsedLows.size() - 1 - offsetFromNow
+                float obLo = plIdx >= 0 and plIdx < parsedLows.size() ? parsedLows.get(plIdx) : na
+                if not na(obLo)
+                    box bxNew = na
+                    if showOB
+                        bxNew := box.new(time[offsetFromNow], highestParsed, time, obLo,
+                             xloc=xloc.bar_time, bgcolor=color.new(colObBear, 80),
+                             border_color=color.new(colObBear, 60),
+                             border_width=1, extend=extend.right)
+                    OB nob = OB.new(highestParsed, obLo, obIdxFound, DIR_BEAR, true, false, bxNew)
+                    bearOBs.unshift(nob)
+                    while bearOBs.size() > obCount
+                        OB old = bearOBs.pop()
+                        if not na(old.bx)
+                            old.bx.delete()
+
+f_updatePivots(swingLen,    false)
+f_updatePivots(internalLen, true)
+f_displayStructure(false, xover_swingH, xunder_swingL, scoreSt)
+f_displayStructure(true,  xover_intH,   xunder_intL,   scoreSt)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   STRONG / WEAK HIGH-LOW
+// ═════════════════════════════════════════════════════════════════════════════
+trail.top := math.max(nz(trail.top, high), high)
+if trail.top == high
+    trail.topTime := time
+trail.bot := math.min(nz(trail.bot, low), low)
+if trail.bot == low
+    trail.botTime := time
+
+if showStrongHL
+    int rightTime = last_bar_time + 20 * (time - time[1])
+    string topTxt = swingTrend.bias == DIR_BEAR ? "Strong High" : "Weak High"
+    string botTxt = swingTrend.bias == DIR_BULL ? "Strong Low"  : "Weak Low"
+    if na(trailTopLn)
+        trailTopLn  := line.new(na, na, na, na, color=color.new(bearCol, 50), xloc=xloc.bar_time, width=1)
+        trailBotLn  := line.new(na, na, na, na, color=color.new(bullCol, 50), xloc=xloc.bar_time, width=1)
+        trailTopLbl := label.new(na, na, "", xloc=xloc.bar_time, style=label.style_label_down,
+             color=color.new(color.gray, 100), textcolor=bearCol, size=size.tiny)
+        trailBotLbl := label.new(na, na, "", xloc=xloc.bar_time, style=label.style_label_up,
+             color=color.new(color.gray, 100), textcolor=bullCol, size=size.tiny)
+    trailTopLn.set_xy1(trail.topTime, trail.top)
+    trailTopLn.set_xy2(rightTime, trail.top)
+    trailBotLn.set_xy1(trail.botTime, trail.bot)
+    trailBotLn.set_xy2(rightTime, trail.bot)
+    trailTopLbl.set_xy(rightTime, trail.top)
+    trailTopLbl.set_text(topTxt)
+    trailBotLbl.set_xy(rightTime, trail.bot)
+    trailBotLbl.set_text(botTxt)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   PREMIUM / DISCOUNT  +  DIRECTION-AWARE OTE
+// ═════════════════════════════════════════════════════════════════════════════
+if showPD and not na(trail.top) and not na(trail.bot) and trail.top > trail.bot
+    float t   = trail.top
+    float b   = trail.bot
+    float pUp = 0.95 * t + 0.05 * b
+    float pLo = 0.525 * t + 0.475 * b
+    float dUp = 0.525 * b + 0.475 * t
+    float dLo = 0.95 * b + 0.05 * t
+    int leftT  = trail.barTime
+    int rightT = last_bar_time + 30 * (time - time[1])
+
+    if na(premiumBox)
+        premiumBox     := box.new(na, na, na, na, xloc=xloc.bar_time, bgcolor=color.new(colPrem, 95), border_color=color.new(color.gray, 100))
+        discountBox    := box.new(na, na, na, na, xloc=xloc.bar_time, bgcolor=color.new(colDisc, 95), border_color=color.new(color.gray, 100))
+        equilibriumBox := box.new(na, na, na, na, xloc=xloc.bar_time, bgcolor=color.new(colEq, 96), border_color=color.new(color.gray, 100))
+        oteBox         := box.new(na, na, na, na, xloc=xloc.bar_time, bgcolor=color.new(colOte, 92), border_color=color.new(color.gray, 100))
+
+    premiumBox.set_left(leftT)
+    premiumBox.set_top(t)
+    premiumBox.set_right(rightT)
+    premiumBox.set_bottom(pUp)
+    equilibriumBox.set_left(leftT)
+    equilibriumBox.set_top(pLo)
+    equilibriumBox.set_right(rightT)
+    equilibriumBox.set_bottom(dUp)
+    discountBox.set_left(leftT)
+    discountBox.set_top(dLo)
+    discountBox.set_right(rightT)
+    discountBox.set_bottom(b)
+
+    if showOTE
+        float pdRangeV = t - b
+        if swingTrend.bias == DIR_BULL
+            float ote_lo = b + 0.214 * pdRangeV
+            float ote_hi = b + 0.382 * pdRangeV
+            oteBox.set_left(leftT)
+            oteBox.set_top(ote_hi)
+            oteBox.set_right(rightT)
+            oteBox.set_bottom(ote_lo)
+        else if swingTrend.bias == DIR_BEAR
+            float ote_hi = t - 0.214 * pdRangeV
+            float ote_lo = t - 0.382 * pdRangeV
+            oteBox.set_left(leftT)
+            oteBox.set_top(ote_hi)
+            oteBox.set_right(rightT)
+            oteBox.set_bottom(ote_lo)
+        else
+            oteBox.set_left(leftT)
+            oteBox.set_top(b)
+            oteBox.set_right(leftT)
+            oteBox.set_bottom(b)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   KILLZONES  (VISUAL + booster stamp only — no longer a confluence gate)
+// ═════════════════════════════════════════════════════════════════════════════
+inAsia       = not na(time(timeframe.period, asianSess,  NY_TZ))
+inAsiaPrev   = not na(time(timeframe.period, asianSess,  NY_TZ)[1])
+inLondon     = not na(time(timeframe.period, londonSess, NY_TZ))
+inLondonPrev = not na(time(timeframe.period, londonSess, NY_TZ)[1])
+inNYAM       = not na(time(timeframe.period, nyamSess,   NY_TZ))
+inNYAMPrev   = not na(time(timeframe.period, nyamSess,   NY_TZ)[1])
+
+// v2.0: full trading sessions (broader than killzones) for the timing booster.
+inSessNY   = useSessNY   and not na(time(timeframe.period, sessNY,   NY_TZ))
+inSessLon  = useSessLon  and not na(time(timeframe.period, sessLon,  NY_TZ))
+inSessAsia = useSessAsia and not na(time(timeframe.period, sessAsia, NY_TZ))
+bool inAnySession = inSessNY or inSessLon or inSessAsia
+
+// v2.5.1: each session tracks ITS OWN box (ss.bx). The old code updated
+// kzBoxes.first() — the most recently CREATED box — which corrupted the display
+// whenever two enabled sessions overlapped. kzBoxes is retention-only now.
+f_updateSession(SessionStore ss, bool inSess, bool inSessPrev, color kzCol, bool useIt) =>
+    bool starting = useIt and inSess and not inSessPrev
+    bool ongoing  = useIt and ss.active and inSess and inSessPrev
+    bool ending   = useIt and ss.active and not inSess and inSessPrev
+
+    if starting
+        ss.curHi    := high
+        ss.curLo    := low
+        ss.openTime := time
+        ss.active   := true
+        if showKzBox
+            box bx = box.new(time, high, time, low, xloc=xloc.bar_time,
+                 bgcolor=kzCol, border_color=color.new(color.gray, 100),
+                 text=ss.name, text_color=color.new(C_TBL_FG, 40), text_size=size.tiny)
+            ss.bx := bx
+            kzBoxes.unshift(bx)
+            while kzBoxes.size() > 9
+                box old = kzBoxes.pop()
+                old.delete()
+
+    if ongoing
+        ss.curHi := math.max(ss.curHi, high)
+        ss.curLo := math.min(ss.curLo, low)
+        if showKzBox and not na(ss.bx)
+            ss.bx.set_top(ss.curHi)
+            ss.bx.set_bottom(ss.curLo)
+            ss.bx.set_right(time)
+
+    if ending
+        ss.compHi.unshift(ss.curHi)
+        ss.compLo.unshift(ss.curLo)
+        ss.compEnd.unshift(time)
+        while ss.compHi.size() > 10
+            ss.compHi.pop()
+            ss.compLo.pop()
+            ss.compEnd.pop()
+        ss.active := false
+        ss.bx     := na
+    0
+
+f_updateSession(ssAsia,   inAsia,   inAsiaPrev,   color.new(colKzA, 92), useAsia)
+f_updateSession(ssLondon, inLondon, inLondonPrev, color.new(colKzL, 92), useLondon)
+f_updateSession(ssNYAM,   inNYAM,   inNYAMPrev,   color.new(colKzN, 92), useNYAM)
+
+inAnyKillzone() =>
+    (useAsia and ssAsia.active) or (useLondon and ssLondon.active) or (useNYAM and ssNYAM.active)
+
+activeKzName() =>
+    string s = "—"
+    if useAsia and ssAsia.active
+        s := "Asian"
+    if useLondon and ssLondon.active
+        s := "London"
+    if useNYAM and ssNYAM.active
+        s := "NY AM"
+    s
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   DAILY / WEEKLY REFERENCE LEVELS
+//   ⚠ lookahead_on + [1] = the LAST COMPLETED daily/weekly bar on BOTH
+//   historical and realtime bars (standard non-repainting idiom, same as the
+//   HTF FVG calls). Do NOT change back to lookahead_off — the old
+//   lookahead_off + [1] was one HTF bar staler on historical bars than in
+//   realtime, so bar replay lied about the daily-sweep veto.
+// ═════════════════════════════════════════════════════════════════════════════
+[pdHigh, pdLow, pdOpen, pdClose, pdAtr] = request.security(syminfo.tickerid, "1D",
+     [high[1], low[1], open[1], close[1], ta.atr(14)[1]], lookahead=barmerge.lookahead_on)
+[pwHigh, pwLow] = request.security(syminfo.tickerid, "1W",
+     [high[1], low[1]], lookahead=barmerge.lookahead_on)
+float prevDayMid = (not na(pdHigh) and not na(pdLow)) ? 0.5 * (pdHigh + pdLow) : na
+float pdRangeD   = (not na(pdHigh) and not na(pdLow)) ? (pdHigh - pdLow)        : na
+float pdBody     = (not na(pdClose) and not na(pdOpen)) ? (pdClose - pdOpen)    : na
+bool dailyStrongBull = not na(pdRangeD) and pdRangeD > 0 and not na(pdAtr) and not na(pdBody)
+     and pdClose > pdOpen
+     and pdClose >= pdLow + (1.0 - strongCloseFrac) * pdRangeD
+     and math.abs(pdBody) >= strongCloseAtrMult * pdAtr
+bool dailyStrongBear = not na(pdRangeD) and pdRangeD > 0 and not na(pdAtr) and not na(pdBody)
+     and pdClose < pdOpen
+     and pdClose <= pdLow + strongCloseFrac * pdRangeD
+     and math.abs(pdBody) >= strongCloseAtrMult * pdAtr
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   SMT DIVERGENCE  (v1.7 — this asset vs a correlated one, rolling-window)
+// ═════════════════════════════════════════════════════════════════════════════
+[smtHigh, smtLow] = request.security(smtSymbol, timeframe.period, [high, low], lookahead=barmerge.lookahead_off)
+float ourPrevLow   = ta.lowest(low,      smtLen)[1]
+float ourPrevHigh  = ta.highest(high,    smtLen)[1]
+float corrPrevLow  = ta.lowest(smtLow,   smtLen)[1]
+float corrPrevHigh = ta.highest(smtHigh, smtLen)[1]
+// Bullish SMT: WE make a new low, the correlated asset does NOT (holds higher).
+bool smtBull = smtOn and not na(ourPrevLow)  and not na(corrPrevLow)  and not na(smtLow)
+     and low  < ourPrevLow  and smtLow  >= corrPrevLow
+// Bearish SMT: WE make a new high, the correlated asset does NOT (holds lower).
+bool smtBear = smtOn and not na(ourPrevHigh) and not na(corrPrevHigh) and not na(smtHigh)
+     and high > ourPrevHigh and smtHigh <= corrPrevHigh
+if smtOn and barstate.isconfirmed
+    if smtBull
+        smtBarBull  := bar_index
+        smtFlagBull := true
+    if smtBear
+        smtBarBear  := bar_index
+        smtFlagBear := true
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   SWEEP DETECTION  —  stamps KZ status AT the sweep bar (booster use only)
+// ═════════════════════════════════════════════════════════════════════════════
+f_checkSessionSweep(SessionStore ss, ScoreState st, bool inKzNow, bool inSessNow) =>
+    if ss.compLo.size() > 0
+        float lvl = ss.compLo.first()
+        if not na(lvl) and low < lvl - sweepWickAtr * atrFast and close > lvl
+            st.sweepBarBull := bar_index
+            st.sweepLvlBull := lvl
+            st.hasSweepBull := true
+            st.sweepKzBull  := inKzNow
+            st.sweepSessBull := inSessNow
+            st.sweepSrcBull := ss.name
+    if ss.compHi.size() > 0
+        float lvl = ss.compHi.first()
+        if not na(lvl) and high > lvl + sweepWickAtr * atrFast and close < lvl
+            st.sweepBarBear := bar_index
+            st.sweepLvlBear := lvl
+            st.hasSweepBear := true
+            st.sweepKzBear  := inKzNow
+            st.sweepSessBear := inSessNow
+            st.sweepSrcBear := ss.name
+
+// Sweep-rejection quality (v2.4): rejection wick vs body on the current bar.
+float _swBody = math.abs(close - open)
+bool bullRej = (math.min(open, close) - low) >= rejWickMult * _swBody
+bool bearRej = (high - math.max(open, close)) >= rejWickMult * _swBody
+
+if barstate.isconfirmed
+    bool kzNow   = inAnyKillzone()
+    bool sessNow = inAnySession
+    f_checkSessionSweep(ssAsia,   scoreSt, kzNow, sessNow)
+    f_checkSessionSweep(ssLondon, scoreSt, kzNow, sessNow)
+    f_checkSessionSweep(ssNYAM,   scoreSt, kzNow, sessNow)
+    if not na(swingLow.price) and low < swingLow.price - sweepWickAtr * atrFast and close > swingLow.price
+        scoreSt.sweepBarBull := bar_index
+        scoreSt.sweepLvlBull := swingLow.price
+        scoreSt.hasSweepBull := true
+        scoreSt.sweepKzBull  := kzNow
+        scoreSt.sweepSessBull := sessNow
+        scoreSt.sweepSrcBull := "Swing"
+    if not na(swingHigh.price) and high > swingHigh.price + sweepWickAtr * atrFast and close < swingHigh.price
+        scoreSt.sweepBarBear := bar_index
+        scoreSt.sweepLvlBear := swingHigh.price
+        scoreSt.hasSweepBear := true
+        scoreSt.sweepKzBear  := kzNow
+        scoreSt.sweepSessBear := sessNow
+        scoreSt.sweepSrcBear := "Swing"
+    // v1.5: sweeps of daily / weekly reference levels (weekly overrides daily as
+    // the more significant pool when both trigger on the same bar).
+    if dailySweepOn
+        if not na(pdLow) and low < pdLow - sweepWickAtr * atrFast and close > pdLow
+            scoreSt.sweepBarBull := bar_index
+            scoreSt.sweepLvlBull := pdLow
+            scoreSt.hasSweepBull := true
+            scoreSt.sweepKzBull  := kzNow
+            scoreSt.sweepSessBull := sessNow
+            scoreSt.sweepSrcBull := "PDL"
+        if not na(pwLow) and low < pwLow - sweepWickAtr * atrFast and close > pwLow
+            scoreSt.sweepBarBull := bar_index
+            scoreSt.sweepLvlBull := pwLow
+            scoreSt.hasSweepBull := true
+            scoreSt.sweepKzBull  := kzNow
+            scoreSt.sweepSessBull := sessNow
+            scoreSt.sweepSrcBull := "PWL"
+        if not na(pdHigh) and high > pdHigh + sweepWickAtr * atrFast and close < pdHigh
+            scoreSt.sweepBarBear := bar_index
+            scoreSt.sweepLvlBear := pdHigh
+            scoreSt.hasSweepBear := true
+            scoreSt.sweepKzBear  := kzNow
+            scoreSt.sweepSessBear := sessNow
+            scoreSt.sweepSrcBear := "PDH"
+        if not na(pwHigh) and high > pwHigh + sweepWickAtr * atrFast and close < pwHigh
+            scoreSt.sweepBarBear := bar_index
+            scoreSt.sweepLvlBear := pwHigh
+            scoreSt.hasSweepBear := true
+            scoreSt.sweepKzBear  := kzNow
+            scoreSt.sweepSessBear := sessNow
+            scoreSt.sweepSrcBear := "PWH"
+    // stamp rejection quality for whichever sweep was recorded this bar (v2.4)
+    if scoreSt.sweepBarBull == bar_index
+        scoreSt.sweepRejBull := bullRej
+    if scoreSt.sweepBarBear == bar_index
+        scoreSt.sweepRejBear := bearRej
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   FAIR VALUE GAPS
+// ═════════════════════════════════════════════════════════════════════════════
+f_isMitigated(FVGZone z, float h, float l, float o, float c, string method) =>
+    bool r = false
+    if z.isBull
+        if method == MIT_WICK
+            r := l <= z.bot
+        else if method == MIT_BODY
+            r := math.min(o, c) <= z.bot
+        else if method == MIT_WICK50
+            r := l <= z.mid
+        else if method == MIT_BODY50
+            r := math.min(o, c) <= z.mid
+    else
+        if method == MIT_WICK
+            r := h >= z.top
+        else if method == MIT_BODY
+            r := math.max(o, c) >= z.top
+        else if method == MIT_WICK50
+            r := h >= z.mid
+        else if method == MIT_BODY50
+            r := math.max(o, c) >= z.mid
+    r
+
+f_createFVG(string source, string tfLbl, bool isBull, float top, float bot, int leftBar) =>
+    color base = source == "Chart" ? (isBull ? colFvgCBull : colFvgCBear) : source == "HTF1" ? (isBull ? colFvgHBull : colFvgHBear) : (isBull ? colFvgH2Bull : colFvgH2Bear)
+    color boxC = color.new(base, boxAlpha)
+    int rightBar = bar_index + 5
+    float midV = (top + bot) / 2.0
+    box bx = box.new(leftBar, top, rightBar, bot, bgcolor=boxC,
+         border_color=color.new(base, 100), border_width=0)
+    line mid = line.new(leftBar, midV, rightBar, midV,
+         color=color.new(base, 50), style=line.style_dotted, width=1)
+    label lbl = label.new(rightBar, midV, tfLbl + " FVG", style=label.style_label_left,
+         color=color.new(color.gray, 100), textcolor=color.new(base, 0), size=size.tiny)
+    FVGZone.new(isBull, top, bot, midV, leftBar, false, false, bx, mid, lbl, tfLbl, source)
+
+f_updateFVG(array<FVGZone> arr, int maxUnmit, int maxMit, string srcName, bool allowIFVGSpawn) =>
+    if arr.size() > 0
+        int rb = bar_index + 5
+        for i = 0 to arr.size() - 1
+            FVGZone z = arr.get(i)
+            if not z.mitigated
+                if f_isMitigated(z, high, low, open, close, fvgMit)
+                    z.mitigated := true
+                    if not na(z.bx)
+                        z.bx.set_right(bar_index)
+                        z.bx.set_bgcolor(color.new(mitColor, boxAlpha))
+                        z.bx.set_border_color(color.new(mitColor, 100))
+                    if not na(z.lnMid)
+                        z.lnMid.set_x2(bar_index)
+                        z.lnMid.set_color(color.new(mitColor, 70))
+                    if not na(z.lbl)
+                        z.lbl.delete()
+                        z.lbl := na
+                    if fvgShowIFVG and allowIFVGSpawn
+                        bool flippedBull = not z.isBull
+                        color fbase = flippedBull ? colIfvgBull : colIfvgBear
+                        box ibx = box.new(z.leftBar, z.top, rb, z.bot,
+                             bgcolor=color.new(fbase, math.min(95, boxAlpha + 5)),
+                             border_color=color.new(fbase, 40), border_width=1,
+                             border_style=line.style_dashed)
+                        FVGZone iz = FVGZone.new(flippedBull, z.top, z.bot, z.mid, z.leftBar,
+                             false, true, ibx, na, na, z.tfLabel, srcName)
+                        // v2.5.1 fix: push (newest at END) so the prune loop —
+                        // which counts from the end — keeps the NEWEST iFVGs.
+                        // unshift here inverted retention (kept oldest).
+                        ifvgAll.push(iz)
+                else
+                    if not na(z.bx)
+                        z.bx.set_right(rb)
+                    if not na(z.lnMid)
+                        z.lnMid.set_x2(rb)
+                    if not na(z.lbl)
+                        z.lbl.set_x(rb)
+
+        int n_snap = arr.size()
+        int unmitCount = 0
+        int mitCount = 0
+        for k = 0 to n_snap - 1
+            int i = n_snap - 1 - k
+            if i < arr.size()
+                FVGZone z = arr.get(i)
+                bool drop = false
+                if not z.mitigated
+                    unmitCount += 1
+                    if unmitCount > maxUnmit
+                        drop := true
+                else
+                    mitCount += 1
+                    if mitCount > maxMit
+                        drop := true
+                if drop
+                    if not na(z.bx)
+                        z.bx.delete()
+                    if not na(z.lnMid)
+                        z.lnMid.delete()
+                    if not na(z.lbl)
+                        z.lbl.delete()
+                    arr.remove(i)
+
+// — Chart-TF FVG detection ──────────────────────────────────────────────────
+if fvgChartOn and barstate.isconfirmed and bar_index >= 2
+    float a_h = high[2]
+    float a_l = low[2]
+    float c_h = high
+    float c_l = low
+    if a_h < c_l and (c_l - a_h) > fvgAtrMin * atrFast
+        FVGZone z = f_createFVG("Chart", f_tfLabel(timeframe.period), true, c_l, a_h, bar_index - 2)
+        fvgChart.push(z)
+    if a_l > c_h and (a_l - c_h) > fvgAtrMin * atrFast
+        FVGZone z = f_createFVG("Chart", f_tfLabel(timeframe.period), false, a_l, c_h, bar_index - 2)
+        fvgChart.push(z)
+
+if fvgChartOn
+    f_updateFVG(fvgChart, fvgMaxUnmit, fvgMaxMit, "Chart", true)
+
+// — HTF FVG (HTF ATR for size filter) ───────────────────────────────────────
+// One tuple security call per HTF layer. ⚠ The [3]/[1] offsets keep this
+// non-repainting under lookahead_on — do NOT remove them. ta.atr(14)[1] = last
+// COMPLETED HTF bar's ATR in both replay and realtime (v2.5.0 leak fix).
+[h_a_h, h_a_l, h_c_h, h_c_l, h_c_t, htf_atr_raw] = request.security(
+     syminfo.tickerid, effFvgHtf1Tf,
+     [high[3], low[3], high[1], low[1], time[1], ta.atr(14)[1]],
+     lookahead=barmerge.lookahead_on)
+float htf_atr = nz(htf_atr_raw, atrFast)
+htf_newBar = not na(h_c_t) and h_c_t != h_c_t[1]
+
+if fvgHtf1On and htf_newBar and not na(h_a_h) and not na(h_c_l)
+    if h_a_h < h_c_l and (h_c_l - h_a_h) > fvgAtrMin * htf_atr
+        FVGZone z = f_createFVG("HTF1", f_tfLabel(effFvgHtf1Tf), true, h_c_l, h_a_h, bar_index - 1)
+        fvgHtf1.push(z)
+    if h_a_l > h_c_h and (h_a_l - h_c_h) > fvgAtrMin * htf_atr
+        FVGZone z = f_createFVG("HTF1", f_tfLabel(effFvgHtf1Tf), false, h_a_l, h_c_h, bar_index - 1)
+        fvgHtf1.push(z)
+
+if fvgHtf1On
+    f_updateFVG(fvgHtf1, fvgMaxUnmit, fvgMaxMit, "HTF1", true)
+
+// — HTF FVG 2 (second higher-TF layer, v2.2) ─────────────────────────────────
+[h2_a_h, h2_a_l, h2_c_h, h2_c_l, h2_c_t, htf2_atr_raw] = request.security(
+     syminfo.tickerid, effFvgHtf2Tf,
+     [high[3], low[3], high[1], low[1], time[1], ta.atr(14)[1]],
+     lookahead=barmerge.lookahead_on)
+float htf2_atr = nz(htf2_atr_raw, atrFast)
+htf2_newBar = not na(h2_c_t) and h2_c_t != h2_c_t[1]
+
+if fvgHtf2On and htf2_newBar and not na(h2_a_h) and not na(h2_c_l)
+    if h2_a_h < h2_c_l and (h2_c_l - h2_a_h) > fvgAtrMin * htf2_atr
+        FVGZone z = f_createFVG("HTF2", f_tfLabel(effFvgHtf2Tf), true, h2_c_l, h2_a_h, bar_index - 1)
+        fvgHtf2.push(z)
+    if h2_a_l > h2_c_h and (h2_a_l - h2_c_h) > fvgAtrMin * htf2_atr
+        FVGZone z = f_createFVG("HTF2", f_tfLabel(effFvgHtf2Tf), false, h2_a_l, h2_c_h, bar_index - 1)
+        fvgHtf2.push(z)
+
+if fvgHtf2On
+    f_updateFVG(fvgHtf2, fvgMaxUnmit, fvgMaxMit, "HTF2", true)
+
+// — HTF bias reads for the optional dual-HTF bias filter ─────────────────────
+// ⚠ lookahead_on + [1] idiom (see daily/weekly refs note).
+[htf1c, htf1e, htf1a] = request.security(syminfo.tickerid, effBiasHtf1Tf,
+     [close[1], ta.ema(close, htfBiasEma)[1], ta.atr(14)[1]], lookahead=barmerge.lookahead_on)
+[htf2c, htf2e, htf2a] = request.security(syminfo.tickerid, effBiasHtf2Tf,
+     [close[1], ta.ema(close, htfBiasEma)[1], ta.atr(14)[1]], lookahead=barmerge.lookahead_on)
+int htf1Dir = na(htf1c) or na(htf1e) ? DIR_NONE : htf1c > htf1e + htfBiasDead * nz(htf1a, 0) ? DIR_BULL : htf1c < htf1e - htfBiasDead * nz(htf1a, 0) ? DIR_BEAR : DIR_NONE
+int htf2Dir = na(htf2c) or na(htf2e) ? DIR_NONE : htf2c > htf2e + htfBiasDead * nz(htf2a, 0) ? DIR_BULL : htf2c < htf2e - htfBiasDead * nz(htf2a, 0) ? DIR_BEAR : DIR_NONE
+
+// — iFVG mitigation + extend + prune ─────────────────────────────────────────
+if ifvgAll.size() > 0
+    int rb = bar_index + 5
+    for i = 0 to ifvgAll.size() - 1
+        FVGZone z = ifvgAll.get(i)
+        if not z.mitigated
+            if f_isMitigated(z, high, low, open, close, fvgMit)
+                z.mitigated := true
+                if not na(z.bx)
+                    z.bx.set_right(bar_index)
+                    z.bx.set_bgcolor(color.new(mitColor, math.min(95, boxAlpha + 5)))
+                    z.bx.set_border_color(color.new(mitColor, 40))
+                if not na(z.lbl)
+                    z.lbl.delete()
+                    z.lbl := na
+            else
+                if not na(z.bx)
+                    z.bx.set_right(rb)
+                if not na(z.lbl)
+                    z.lbl.set_x(rb)
+    int n_iv = ifvgAll.size()
+    int unmitIV = 0
+    int mitIV   = 0
+    for k = 0 to n_iv - 1
+        int i = n_iv - 1 - k
+        if i < ifvgAll.size()
+            FVGZone z = ifvgAll.get(i)
+            bool drop = false
+            if not z.mitigated
+                unmitIV += 1
+                if unmitIV > fvgMaxIFVG
+                    drop := true
+            else
+                mitIV += 1
+                if mitIV > 1
+                    drop := true
+            if drop
+                if not na(z.bx)
+                    z.bx.delete()
+                if not na(z.lbl)
+                    z.lbl.delete()
+                ifvgAll.remove(i)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   BREAKER BLOCKS  (v1.5 — OB close-through polarity flip + retest)
+// ═════════════════════════════════════════════════════════════════════════════
+if showBreakers and barstate.isconfirmed
+    // bearish OB (resistance) CLOSED through upward → bullish breaker (support)
+    if bearOBs.size() > 0
+        for i = 0 to bearOBs.size() - 1
+            OB o = bearOBs.get(i)
+            if o.active and not o.broken and close > o.top
+                o.broken        := true
+                brkBullActive   := true
+                brkBullTop      := o.top
+                brkBullBot      := o.bot
+                brkBullBar      := bar_index
+                brkBullRetested := false
+                brkBullDisp     := (close - open) > dispBodyAtr * atrFast
+                if not na(o.bx)
+                    o.bx.set_bgcolor(color.new(colBrkBull, 78))
+                    o.bx.set_border_color(color.new(colBrkBull, 30))
+    // bullish OB (support) CLOSED through downward → bearish breaker (resistance)
+    if bullOBs.size() > 0
+        for i = 0 to bullOBs.size() - 1
+            OB o = bullOBs.get(i)
+            if o.active and not o.broken and close < o.bot
+                o.broken        := true
+                brkBearActive   := true
+                brkBearTop      := o.top
+                brkBearBot      := o.bot
+                brkBearBar      := bar_index
+                brkBearRetested := false
+                brkBearDisp     := (open - close) > dispBodyAtr * atrFast
+                if not na(o.bx)
+                    o.bx.set_bgcolor(color.new(colBrkBear, 78))
+                    o.bx.set_border_color(color.new(colBrkBear, 30))
+    // retest of a bullish breaker: price must dip to at least the MIDPOINT of the
+    // zone (v1.6 — not just touch the top edge) and close back up bullishly.
+    float brkBullMid = 0.5 * (brkBullTop + brkBullBot)
+    if brkBullActive and not brkBullRetested and bar_index > brkBullBar
+        if low <= brkBullMid and close >= brkBullBot and close > open
+            brkBullRetested := true
+    // retest of a bearish breaker: price must rally to at least the MIDPOINT.
+    float brkBearMid = 0.5 * (brkBearTop + brkBearBot)
+    if brkBearActive and not brkBearRetested and bar_index > brkBearBar
+        if high >= brkBearMid and close <= brkBearTop and close < open
+            brkBearRetested := true
+    // v2.5.0 state-expiry:
+    //   1) ANY breaker — retested or not — dies on a full close back through it.
+    //   2) Every breaker expires sweepLookback bars after it formed, matching
+    //      the recency budget every other veto component already has.
+    if brkBullActive and close < brkBullBot
+        brkBullActive   := false
+        brkBullRetested := false
+    if brkBearActive and close > brkBearTop
+        brkBearActive   := false
+        brkBearRetested := false
+    if brkBullActive and bar_index - brkBullBar > sweepLookback
+        brkBullActive   := false
+        brkBullRetested := false
+    if brkBearActive and bar_index - brkBearBar > sweepLookback
+        brkBearActive   := false
+        brkBearRetested := false
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   BTC BIAS GUARD  (v2.0 hybrid: HTF bias + neutral deadband)
+// ═════════════════════════════════════════════════════════════════════════════
+isChartingBTC = syminfo.basecurrency == "BTC"
+[btc_close, btc_ema, btc_atr] = request.security(btcSymbol, btcBiasTFEff,
+     [close[1], ta.ema(close, btcEmaLen)[1], ta.atr(14)[1]], lookahead=barmerge.lookahead_on)
+float btcDead = btcDeadband * nz(btc_atr, 0.0)
+int btcBias = na(btc_close) or na(btc_ema) ? DIR_NONE
+              : btc_close > btc_ema + btcDead ? DIR_BULL
+              : btc_close < btc_ema - btcDead ? DIR_BEAR : DIR_NONE
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   A+ SCORE — LEAN (3 vetoes + 4 boosters = /7; R:R & stop are filters)
+// ═════════════════════════════════════════════════════════════════════════════
+int setupDir = DIR_NONE
+int chochBar = 0
+float chochLvl = 0.0
+bool hasChoch = false
+
+bool bullChochMoreRecent = scoreSt.hasChochBull and (not scoreSt.hasChochBear or scoreSt.chochBarBull >= scoreSt.chochBarBear)
+bool bearChochMoreRecent = scoreSt.hasChochBear and (not scoreSt.hasChochBull or scoreSt.chochBarBear >  scoreSt.chochBarBull)
+
+if bullChochMoreRecent
+    setupDir := DIR_BULL
+    chochBar := scoreSt.chochBarBull
+    chochLvl := scoreSt.chochLvlBull
+    hasChoch := true
+else if bearChochMoreRecent
+    setupDir := DIR_BEAR
+    chochBar := scoreSt.chochBarBear
+    chochLvl := scoreSt.chochLvlBear
+    hasChoch := true
+
+// ── PD / OTE geometry — shared by the FVG picker, boosters, and add-gate ──────
+float pdMid   = (not na(trail.top) and not na(trail.bot) and trail.top > trail.bot) ? 0.5 * (trail.top + trail.bot) : na
+float pdRange = (not na(trail.top) and not na(trail.bot) and trail.top > trail.bot) ? (trail.top - trail.bot)       : na
+float oteAnchor = na
+if not na(pdRange) and pdRange > 0
+    oteAnchor := setupDir == DIR_BULL ? trail.bot + 0.298 * pdRange
+               : setupDir == DIR_BEAR ? trail.top - 0.298 * pdRange : na
+float refPx = na(oteAnchor) ? close : oteAnchor
+
+// V1: bias agrees with setup direction. v1.5 — selectable source:
+//   Structure (swing CHoCH/BOS) · Strong daily close · Either.
+bool structBull = swingTrend.bias == DIR_BULL
+bool structBear = swingTrend.bias == DIR_BEAR
+bool biasBull = biasMode == "Strong daily close" ? dailyStrongBull
+              : biasMode == "Either"             ? (structBull or dailyStrongBull)
+              :                                     structBull
+bool biasBear = biasMode == "Strong daily close" ? dailyStrongBear
+              : biasMode == "Either"             ? (structBear or dailyStrongBear)
+              :                                     structBear
+bool chartBias = setupDir == DIR_BULL ? biasBull : setupDir == DIR_BEAR ? biasBear : false
+
+// Optional dual-HTF bias gate (v2.2) — ON TOP of the chart bias.
+bool htf1Agree = setupDir == DIR_BULL ? htf1Dir == DIR_BULL : setupDir == DIR_BEAR ? htf1Dir == DIR_BEAR : false
+bool htf2Agree = setupDir == DIR_BULL ? htf2Dir == DIR_BULL : setupDir == DIR_BEAR ? htf2Dir == DIR_BEAR : false
+bool htfBiasOK = htfBiasMode == "4H required"        ? htf2Agree
+              : htfBiasMode == "1H & 4H required"   ? (htf1Agree and htf2Agree)
+              : htfBiasMode == "1H or 4H"           ? (htf1Agree or htf2Agree)
+              :                                        true
+bool v1_bias = chartBias and htfBiasOK
+
+// HYBRID BTC state (needs setupDir): opposed = veto, aligned = directional booster
+bool btcUsable  = btcGuardOn and not isChartingBTC
+bool btcOpposed = btcUsable and (setupDir == DIR_BULL ? btcBias == DIR_BEAR : setupDir == DIR_BEAR ? btcBias == DIR_BULL : false)
+bool btcAligned = btcUsable and (setupDir == DIR_BULL ? btcBias == DIR_BULL : setupDir == DIR_BEAR ? btcBias == DIR_BEAR : false)
+
+// VETO 2 — sweep of a liquidity pool (the sweep IS the pool interaction; v2.0 merge)
+bool v2_sweep = false
+int sweepBar = 0
+float sweepLvl = 0.0
+bool hasSweep = false
+if setupDir == DIR_BULL and scoreSt.hasSweepBull
+    sweepBar := scoreSt.sweepBarBull
+    sweepLvl := scoreSt.sweepLvlBull
+    hasSweep := true
+    v2_sweep := (bar_index - sweepBar) <= sweepLookback
+else if setupDir == DIR_BEAR and scoreSt.hasSweepBear
+    sweepBar := scoreSt.sweepBarBear
+    sweepLvl := scoreSt.sweepLvlBear
+    hasSweep := true
+    v2_sweep := (bar_index - sweepBar) <= sweepLookback
+
+// Sweep-rejection filter (v2.4): require the swept bar to have been a rejection.
+bool sweepRejOK = setupDir == DIR_BULL ? (not sweepRejOn or scoreSt.sweepRejBull) : setupDir == DIR_BEAR ? (not sweepRejOn or scoreSt.sweepRejBear) : true
+v2_sweep := v2_sweep and sweepRejOK
+
+// VETO 3 — MSS: CHoCH OR breaker retest after the sweep
+bool v3_choch = false
+if v2_sweep and hasChoch and hasSweep
+    v3_choch := chochBar >= sweepBar and (chochBar - sweepBar) <= sweepLookback
+
+bool v4_breaker = false
+int brkBar = 0
+if showBreakers and v2_sweep and hasSweep
+    if setupDir == DIR_BULL and brkBullActive and brkBullRetested
+        brkBar := brkBullBar
+        v4_breaker := brkBar >= sweepBar and (brkBar - sweepBar) <= sweepLookback
+    else if setupDir == DIR_BEAR and brkBearActive and brkBearRetested
+        brkBar := brkBearBar
+        v4_breaker := brkBar >= sweepBar and (brkBar - sweepBar) <= sweepLookback
+
+// Displacement-confirmed MSS (v2.4): require a strong break candle on the trigger.
+if dispOn
+    v3_choch := v3_choch and (setupDir == DIR_BULL ? scoreSt.chochDispBull : setupDir == DIR_BEAR ? scoreSt.chochDispBear : false)
+    v4_breaker := v4_breaker and (setupDir == DIR_BULL ? brkBullDisp : setupDir == DIR_BEAR ? brkBearDisp : false)
+
+// MSS CHoCH-only filter (v2.5.1, optional): the internal break must have been a
+// true reversal CHoCH, not a continuation BOS.
+if mssChochOnly
+    v3_choch := v3_choch and (setupDir == DIR_BULL ? scoreSt.chochIsChochBull : setupDir == DIR_BEAR ? scoreSt.chochIsChochBear : false)
+
+bool v3_mss = v3_choch or v4_breaker
+string trigTag = v3_choch ? "CHoCH" : v4_breaker ? "BRK" : "—"
+
+// SMT agreement (for the directional booster)
+bool smtAgree = false
+if smtOn
+    if setupDir == DIR_BULL and smtFlagBull
+        smtAgree := (bar_index - smtBarBull) <= sweepLookback
+    else if setupDir == DIR_BEAR and smtFlagBear
+        smtAgree := (bar_index - smtBarBear) <= sweepLookback
+
+// Regime filter (v2.4): block setups when ADX says the market is ranging.
+// v2.5.1: na ADX (warmup) no longer counts as chop.
+[_dipv, _dimv, _adxv] = ta.dmi(adxLen, adxLen)
+bool regimeBlock = regimeOn and not na(_adxv) and _adxv < adxMin
+
+// Validity: 3 vetoes (bias · sweep · MSS), BTC not opposed, and not chop.
+int vetoCount = (v1_bias ? 1 : 0) + (v2_sweep ? 1 : 0) + (v3_mss ? 1 : 0)
+bool btcBlock = btcOpposed
+bool isValid  = vetoCount == 3 and not btcBlock and not regimeBlock
+
+// LEAN BOOSTERS (4) + FILTERS (stop, R:R) + trade levels
+bool bFvgOb = false
+bool bLoc   = false
+bool bDir   = false
+bool bSess  = false
+bool fStop  = false
+bool fRR    = false
+bool atOTE  = false
+float entryPrice = na
+float stopPrice  = na
+float targetPrice = na
+float rrVal = na
+string tgtSrc = "—"
+
+if isValid
+    // ── PD/OTE-aware entry FVG pick: nearest same-side FVG to the OTE anchor.
+    //    v2.5.1: the FVG must also be on the PULLBACK side of current price
+    //    (below close for longs, above for shorts) — no resting limits placed
+    //    on the wrong side of the market.
+    float aFvgMid = na
+    if fvgChart.size() > 0
+        for i = 0 to fvgChart.size() - 1
+            FVGZone z = fvgChart.get(i)
+            if not z.mitigated and not z.isIFVG and (z.isBull == (setupDir == DIR_BULL)) and (setupDir == DIR_BULL ? z.mid <= close : z.mid >= close)
+                if na(aFvgMid) or math.abs(z.mid - refPx) < math.abs(aFvgMid - refPx)
+                    aFvgMid    := z.mid
+                    entryPrice := z.mid
+    if fvgHtf1.size() > 0
+        for i = 0 to fvgHtf1.size() - 1
+            FVGZone z = fvgHtf1.get(i)
+            if not z.mitigated and not z.isIFVG and (z.isBull == (setupDir == DIR_BULL)) and (setupDir == DIR_BULL ? z.mid <= close : z.mid >= close)
+                if na(aFvgMid) or math.abs(z.mid - refPx) < math.abs(aFvgMid - refPx)
+                    aFvgMid    := z.mid
+                    entryPrice := z.mid
+    if fvgHtf2.size() > 0
+        for i = 0 to fvgHtf2.size() - 1
+            FVGZone z = fvgHtf2.get(i)
+            if not z.mitigated and not z.isIFVG and (z.isBull == (setupDir == DIR_BULL)) and (setupDir == DIR_BULL ? z.mid <= close : z.mid >= close)
+                if na(aFvgMid) or math.abs(z.mid - refPx) < math.abs(aFvgMid - refPx)
+                    aFvgMid    := z.mid
+                    entryPrice := z.mid
+
+    // B1: FVG midpoint sits inside a same-side OB
+    if not na(aFvgMid)
+        if setupDir == DIR_BULL and bullOBs.size() > 0
+            for i = 0 to bullOBs.size() - 1
+                OB o = bullOBs.get(i)
+                if o.active and aFvgMid >= o.bot and aFvgMid <= o.top
+                    bFvgOb := true
+                    break
+        else if setupDir == DIR_BEAR and bearOBs.size() > 0
+            for i = 0 to bearOBs.size() - 1
+                OB o = bearOBs.get(i)
+                if o.active and aFvgMid >= o.bot and aFvgMid <= o.top
+                    bFvgOb := true
+                    break
+
+    // FILTER (stop): correct geometry (below entry for longs) + sane width.
+    // BRK setups stop at the far side of the breaker (tighter); else beyond the wick.
+    if v4_breaker
+        stopPrice := setupDir == DIR_BULL ? brkBullBot - 0.2 * atrFast : brkBearTop + 0.2 * atrFast
+    else if hasSweep
+        stopPrice := setupDir == DIR_BULL ? sweepLvl - 0.2 * atrFast : sweepLvl + 0.2 * atrFast
+    if not na(entryPrice) and not na(stopPrice)
+        bool correctSide = setupDir == DIR_BULL ? stopPrice < entryPrice : stopPrice > entryPrice
+        float stopDist = math.abs(entryPrice - stopPrice)
+        fStop := correctSide and stopDist > 0 and stopDist < stopMaxAtr * atrFast
+
+    // FILTER (R:R): nearest opposing liquidity — swing H/L, opposing OB, or daily/
+    //     weekly level. Compared to the mode-aware target (Day 2R / Swing 3R).
+    if not na(entryPrice) and not na(stopPrice)
+        float oppTarget = na
+        string oppSrc   = "—"
+        if setupDir == DIR_BULL
+            if not na(trail.top) and trail.top > entryPrice
+                oppTarget := trail.top
+                oppSrc := "swing"
+            if bearOBs.size() > 0
+                for i = 0 to bearOBs.size() - 1
+                    OB o = bearOBs.get(i)
+                    if o.active and o.bot > entryPrice and (na(oppTarget) or o.bot < oppTarget)
+                        oppTarget := o.bot
+                        oppSrc := "OB"
+            if not na(pdHigh) and pdHigh > entryPrice and (na(oppTarget) or pdHigh < oppTarget)
+                oppTarget := pdHigh
+                oppSrc := "PDH"
+            if not na(pwHigh) and pwHigh > entryPrice and (na(oppTarget) or pwHigh < oppTarget)
+                oppTarget := pwHigh
+                oppSrc := "PWH"
+        else if setupDir == DIR_BEAR
+            if not na(trail.bot) and trail.bot < entryPrice
+                oppTarget := trail.bot
+                oppSrc := "swing"
+            if bullOBs.size() > 0
+                for i = 0 to bullOBs.size() - 1
+                    OB o = bullOBs.get(i)
+                    if o.active and o.top < entryPrice and (na(oppTarget) or o.top > oppTarget)
+                        oppTarget := o.top
+                        oppSrc := "OB"
+            if not na(pdLow) and pdLow < entryPrice and (na(oppTarget) or pdLow > oppTarget)
+                oppTarget := pdLow
+                oppSrc := "PDL"
+            if not na(pwLow) and pwLow < entryPrice and (na(oppTarget) or pwLow > oppTarget)
+                oppTarget := pwLow
+                oppSrc := "PWL"
+        if not na(oppTarget)
+            targetPrice := oppTarget
+            tgtSrc := oppSrc
+            float risk   = math.abs(entryPrice - stopPrice)
+            float reward = math.abs(oppTarget - entryPrice)
+            rrVal := risk > 0 ? reward / risk : na
+            fRR := not na(rrVal) and rrVal >= rrTargetEff
+
+    // B2: LOCATION — entry in discount (bull) / premium (bear) by the swing
+    //     equilibrium OR the prior-day 50% (merges old PD + OTE). atOTE = display tag.
+    if not na(entryPrice)
+        bool swEqOK = not na(pdMid)      and (setupDir == DIR_BULL ? entryPrice <= pdMid      : setupDir == DIR_BEAR ? entryPrice >= pdMid      : false)
+        bool pdEqOK = not na(prevDayMid) and (setupDir == DIR_BULL ? entryPrice <= prevDayMid : setupDir == DIR_BEAR ? entryPrice >= prevDayMid : false)
+        bLoc := swEqOK or pdEqOK
+    if not na(entryPrice) and not na(pdRange) and pdRange > 0
+        if setupDir == DIR_BULL
+            atOTE := entryPrice >= trail.bot + 0.214 * pdRange and entryPrice <= trail.bot + 0.382 * pdRange
+        else if setupDir == DIR_BEAR
+            atOTE := entryPrice <= trail.top - 0.214 * pdRange and entryPrice >= trail.top - 0.382 * pdRange
+
+    // B3: DIRECTIONAL — BTC aligned (hybrid guard) OR SMT divergence agrees
+    bDir := btcAligned or smtAgree
+
+    // B4: SESSION TIMING — the sweep happened during an enabled full session
+    bSess := sessTimingOn and (setupDir == DIR_BULL ? scoreSt.sweepSessBull : setupDir == DIR_BEAR ? scoreSt.sweepSessBear : false)
+
+int boosterCount = (bFvgOb ? 1 : 0) + (bLoc ? 1 : 0) + (bDir ? 1 : 0) + (bSess ? 1 : 0)
+int totalScore = vetoCount + (isValid ? boosterCount : 0)   // 0..7
+bool tradeable = fStop and fRR
+
+// Fixed /7 scale: A++ =7 · A+ =6 · A =5 · B =valid-but-weak.
+int maxScore     = 7
+int aThresh      = 5
+int aPlusTh      = 6
+int aPlusPlusTh  = 7
+int effStackTier = stackTier
+
+// ── 0.71 reaction level + -0.27 TP1 projection (display + precision only) ─────
+// 0.71 retracement of the active swing (sits inside the OTE band). -0.27 is a
+// first-target projection beyond the impulse. Neither feeds the score.
+float lvl071  = na
+float tp1Price = na
+bool  at071   = false
+if not na(pdRange) and pdRange > 0
+    lvl071   := setupDir == DIR_BULL ? trail.top - 0.71 * pdRange
+              : setupDir == DIR_BEAR ? trail.bot + 0.71 * pdRange : na
+    tp1Price := setupDir == DIR_BULL ? trail.top + 0.27 * pdRange
+              : setupDir == DIR_BEAR ? trail.bot - 0.27 * pdRange : na
+    if not na(entryPrice) and not na(lvl071)
+        at071 := math.abs(entryPrice - lvl071) <= 0.05 * pdRange
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   STACK / ADD-ON GATE  —  judges CURRENT price, not the original entry zone
+// ═════════════════════════════════════════════════════════════════════════════
+bool   addOK  = false
+bool   addOte = false
+string addTxt = "—"
+float  addRR  = na
+if isValid and not na(pdMid) and not na(pdRange) and pdRange > 0
+    bool stillCheap = setupDir == DIR_BULL ? close <= pdMid : close >= pdMid
+    addOte := setupDir == DIR_BULL
+         ? (close >= trail.bot + 0.214 * pdRange and close <= trail.bot + 0.382 * pdRange)
+         : (close <= trail.top - 0.214 * pdRange and close >= trail.top - 0.382 * pdRange)
+    addOK  := totalScore >= effStackTier and stillCheap and tradeable
+    addTxt := addOK ? (addOte ? "✓ ADD (OTE)" : "✓ ADD") : "✗ HOLD ONLY"
+    if not na(stopPrice) and not na(targetPrice)
+        float addRisk = math.abs(close - stopPrice)
+        addRR := addRisk > 0 ? math.abs(targetPrice - close) / addRisk : na
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   LEVEL DRAWING — daily/weekly refs + prior-day 50% + 0.71 + TP1  (v1.5)
+// ═════════════════════════════════════════════════════════════════════════════
+f_levelDraw(line ln, label lb, float lvl, int rT) =>
+    ln.set_xy1(bar_index - 1, lvl)
+    ln.set_xy2(bar_index, lvl)
+    lb.set_xy(rT, lvl)
+
+if barstate.islast
+    int rT = bar_index + 8
+    if useDailyRefs and not na(pdHigh)
+        if na(lnPDH)
+            lnPDH := line.new(na, na, na, na, xloc=xloc.bar_index, extend=extend.right, color=color.new(colPDH, 45), style=line.style_dashed, width=1)
+            lbPDH := label.new(na, na, "PDH", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.gray, 100), textcolor=colPDH, size=size.tiny)
+        f_levelDraw(lnPDH, lbPDH, pdHigh, rT)
+    if useDailyRefs and not na(pdLow)
+        if na(lnPDL)
+            lnPDL := line.new(na, na, na, na, xloc=xloc.bar_index, extend=extend.right, color=color.new(colPDL, 45), style=line.style_dashed, width=1)
+            lbPDL := label.new(na, na, "PDL", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.gray, 100), textcolor=colPDL, size=size.tiny)
+        f_levelDraw(lnPDL, lbPDL, pdLow, rT)
+    if useDailyRefs and not na(pwHigh)
+        if na(lnPWH)
+            lnPWH := line.new(na, na, na, na, xloc=xloc.bar_index, extend=extend.right, color=color.new(colPWH, 50), style=line.style_dotted, width=1)
+            lbPWH := label.new(na, na, "PWH", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.gray, 100), textcolor=color.new(colPWH, 0), size=size.tiny)
+        f_levelDraw(lnPWH, lbPWH, pwHigh, rT)
+    if useDailyRefs and not na(pwLow)
+        if na(lnPWL)
+            lnPWL := line.new(na, na, na, na, xloc=xloc.bar_index, extend=extend.right, color=color.new(colPWL, 50), style=line.style_dotted, width=1)
+            lbPWL := label.new(na, na, "PWL", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.gray, 100), textcolor=color.new(colPWL, 0), size=size.tiny)
+        f_levelDraw(lnPWL, lbPWL, pwLow, rT)
+    if usePrevDayEq and not na(prevDayMid)
+        if na(lnPDE)
+            lnPDE := line.new(na, na, na, na, xloc=xloc.bar_index, extend=extend.right, color=color.new(colPDE, 40), style=line.style_dotted, width=1)
+            lbPDE := label.new(na, na, "PD 50%", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.gray, 100), textcolor=color.new(colPDE, 0), size=size.tiny)
+        f_levelDraw(lnPDE, lbPDE, prevDayMid, rT)
+    if show071 and not na(lvl071)
+        if na(ln071)
+            ln071 := line.new(na, na, na, na, xloc=xloc.bar_index, extend=extend.right, color=color.new(colOte, 20), style=line.style_solid, width=1)
+            lb071 := label.new(na, na, "0.71", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.gray, 100), textcolor=color.new(colOte, 0), size=size.tiny)
+        f_levelDraw(ln071, lb071, lvl071, rT)
+    if showTP1Ext and not na(tp1Price)
+        if na(lnTP1)
+            lnTP1 := line.new(na, na, na, na, xloc=xloc.bar_index, extend=extend.right, color=color.new(colTP1, 25), style=line.style_dashed, width=1)
+            lbTP1 := label.new(na, na, "TP1 -0.27", xloc=xloc.bar_index, style=label.style_label_left, color=color.new(color.gray, 100), textcolor=color.new(colTP1, 0), size=size.tiny)
+        f_levelDraw(lnTP1, lbTP1, tp1Price, rT)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   SETUP CARD
+// ═════════════════════════════════════════════════════════════════════════════
+int cardRows = cardMode == "Full" ? 11 : 6
+var table cardTbl = table.new(f_pos(cardPos), 2, cardRows, bgcolor=C_TBL_BG,
+     border_color=color.new(C_TBL_FG, 70), border_width=1,
+     frame_color=color.new(C_TBL_FG, 70), frame_width=1)
+
+if showSetupCard and barstate.islast
+    string dirStr  = setupDir == DIR_BULL ? "BULL" : setupDir == DIR_BEAR ? "BEAR" : "—"
+    color  dirCol  = setupDir == DIR_BULL ? bullCol : setupDir == DIR_BEAR ? bearCol : color.new(C_TBL_FG, 50)
+    string noTradeWhy = not fStop ? "stop" : not fRR ? "RR" : ""
+    string gradeLtr = not isValid ? "—" : totalScore >= aPlusPlusTh ? "A++" : totalScore >= aPlusTh ? "A+" : totalScore >= aThresh ? "A" : "B"
+    string stateTxt = not isValid ? (btcBlock ? "BLOCKED · BTC opposed" : regimeBlock ? "BLOCKED · chop" : "WAITING")
+         : totalScore >= aPlusPlusTh ? (tradeable ? "A++  SIZE UP" : "A++ · no-trade(" + noTradeWhy + ")")
+         : totalScore >= aPlusTh     ? (tradeable ? "A+  TAKE"      : "A+ · no-trade(" + noTradeWhy + ")")
+         : totalScore >= aThresh     ? "A  CAUTION"
+         : "B  (valid, weak)"
+    color  stateCol = (isValid and totalScore >= aPlusTh and tradeable) ? bullCol : (isValid and totalScore >= aThresh) ? color.new(#f5c542, 0) : color.new(C_TBL_FG, 30)
+    bool   confirmed = barstate.isconfirmed
+
+    string missing = ""
+    missing := missing + (v1_bias ? "" : "bias ")
+    missing := missing + (v2_sweep ? "" : "sweep ")
+    missing := missing + (v3_mss ? "" : "shift ")
+
+    string sweptStr  = setupDir == DIR_BULL ? scoreSt.sweepSrcBull : setupDir == DIR_BEAR ? scoreSt.sweepSrcBear : "—"
+    string dirCell   = isValid ? dirStr + "  " + trigTag : dirStr
+    string scoreFrac = str.tostring(totalScore) + "/" + str.tostring(maxScore)
+    string entryStr  = na(entryPrice) ? "—" : str.tostring(entryPrice, format.mintick) + (at071 ? "  @0.71" : "")
+    string stopStr   = na(stopPrice)  ? "—" : str.tostring(stopPrice,  format.mintick) + (v4_breaker ? "  (brk)" : "")
+    string rrStr     = na(rrVal)      ? "—" : str.tostring(rrVal, "#.#") + "R"
+
+    // Header — both modes
+    table.cell(cardTbl, 0, 0, "A+ ENGINE", text_color=color.new(C_TBL_FG, 0), bgcolor=color.new(#262f3d, 0), text_size=size.small)
+    table.cell(cardTbl, 1, 0, dirCell, text_color=dirCol, bgcolor=color.new(#262f3d, 0), text_size=size.small)
+
+    if cardMode == "Compact"
+        string verdictTxt = isValid ? stateTxt : (btcBlock ? "BLOCKED · BTC opposed" : regimeBlock ? "BLOCKED · chop" : ("WAITING · need " + (missing == "" ? "—" : missing)))
+        string tgtC = (na(targetPrice) ? "—" : str.tostring(targetPrice, format.mintick)) + (na(rrVal) ? "" : "   ·   " + rrStr)
+        color  addColC = addOK ? bullCol : color.new(C_TBL_FG, 30)
+        table.cell(cardTbl, 0, 1, "Verdict", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 1, verdictTxt, text_color=stateCol, text_size=size.tiny)
+        table.cell(cardTbl, 0, 2, "Entry", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 2, entryStr, text_color=color.new(at071 ? #f5c542 : C_TBL_FG, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 3, "Stop", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 3, stopStr, text_color=color.new(bearCol, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 4, "Target", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 4, tgtC, text_color=color.new(bullCol, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 5, "Add", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 5, addTxt, text_color=addColC, text_size=size.tiny)
+    else
+        string pendTxt  = confirmed ? "CONFIRMED" : "PENDING (waiting close)"
+        color  pendCol  = confirmed ? color.new(C_TBL_FG, 0) : color.new(#f5c542, 0)
+        string tp1Str   = (showTP1Ext and not na(tp1Price)) ? "   TP1 " + str.tostring(tp1Price, format.mintick) : ""
+        string targetSF = (na(targetPrice) ? "—" : str.tostring(targetPrice, format.mintick) + "  [" + tgtSrc + "]") + tp1Str
+        string rrCell   = rrStr + (na(addRR) ? "" : "   (add " + str.tostring(addRR, "#.#") + "R)")
+        color  addCol   = addOK ? bullCol : color.new(C_TBL_FG, 30)
+        string whyTxt = isValid
+             ? "Swept " + sweptStr + " · " + trigTag + " | "
+                         + (bFvgOb ? "✓FVG-OB " : "—FVG-OB ")
+                         + (bLoc   ? (atOTE ? "✓OTE " : "✓disc ") : "—disc ")
+                         + (bDir   ? (btcAligned ? "✓BTC " : "✓SMT ") : "—dir ")
+                         + (bSess  ? "✓sess " : "—sess ")
+                         + "| " + (fStop ? "✓stop " : "✗stop ")
+                         + (fRR ? "✓RR" : "✗RR")
+             : (btcBlock ? "Blocked: BTC opposed" : regimeBlock ? "Blocked: chop (ADX)" : "Missing: " + (missing == "" ? "—" : missing))
+        table.cell(cardTbl, 0, 1, "Grade", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 1, gradeLtr + "  ·  " + scoreFrac + "  (" + str.tostring(vetoCount) + "v + " + str.tostring(boosterCount) + "b)", text_color=stateCol, text_size=size.tiny)
+        table.cell(cardTbl, 0, 2, "State", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 2, stateTxt, text_color=stateCol, text_size=size.tiny)
+        table.cell(cardTbl, 0, 3, "Bar", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 3, pendTxt, text_color=pendCol, text_size=size.tiny)
+        table.cell(cardTbl, 0, 4, "Killzone", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 4, activeKzName(), text_color=color.new(C_TBL_FG, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 5, "Entry", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 5, entryStr, text_color=color.new(at071 ? #f5c542 : C_TBL_FG, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 6, "Stop", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 6, stopStr, text_color=color.new(bearCol, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 7, "Target", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 7, targetSF, text_color=color.new(bullCol, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 8, "R:R", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 8, rrCell, text_color=color.new(C_TBL_FG, 0), text_size=size.tiny)
+        table.cell(cardTbl, 0, 9, "Add", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 9, addTxt, text_color=addCol, text_size=size.tiny)
+        table.cell(cardTbl, 0, 10, "Why", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+        table.cell(cardTbl, 1, 10, whyTxt, text_color=color.new(C_TBL_FG, 10), text_size=size.tiny)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   STATUS LINE
+// ═════════════════════════════════════════════════════════════════════════════
+var table statusTbl = table.new(f_pos(statusPos), 1, 1,
+     bgcolor=color.new(C_TBL_BG, 30), border_color=color.new(C_TBL_FG, 70), border_width=1)
+
+if showStatusBar and barstate.islast
+    string s = ""
+    if isValid
+        string g = totalScore >= aPlusPlusTh ? "A++" : totalScore >= aPlusTh ? "A+" : totalScore >= aThresh ? "A" : "B"
+        s := "Grade " + g + " — " + (setupDir == DIR_BULL ? "BULLISH" : "BEARISH")
+             + "  •  " + (addOK ? "ADD OK" : "hold only")
+    else if btcBlock
+        s := "BLOCKED — BTC opposed"
+    else if regimeBlock
+        s := "BLOCKED — chop (ADX < min)"
+    else
+        s := "Waiting: "
+        if not v1_bias
+            s := s + "bias  "
+        if not v2_sweep
+            s := s + "sweep  "
+        if not v3_mss
+            s := s + "shift(CHoCH/BRK)"
+    table.cell(statusTbl, 0, 0, s, text_color=color.new(C_TBL_FG, 0),
+         text_size=size.tiny,
+         bgcolor=isValid ? color.new(bullCol, 70) : color.new(#262f3d, 30))
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   MTF DASHBOARD  (v2.3 — separate table, lightweight per-TF bias + watch flag)
+//   ⚠ lookahead_on + [1] idiom (see daily/weekly refs note).
+//   v2.5.1: TFs BELOW the chart TF render "n/a" — a lower-TF security read
+//   returns one arbitrary intrabar sample and is not a valid bias.
+// ═════════════════════════════════════════════════════════════════════════════
+f_tfState(simple string tf) =>
+    [c, e, hh, ll] = request.security(syminfo.tickerid, tf,
+         [close[1], ta.ema(close, dashEma)[1], ta.highest(high, dashLen)[1], ta.lowest(low, dashLen)[1]],
+         lookahead=barmerge.lookahead_on)
+    int dir = na(c) or na(e) ? 0 : c > e ? 1 : c < e ? -1 : 0
+    float mid = (na(hh) or na(ll)) ? na : 0.5 * (hh + ll)
+    bool watch = not na(mid) and ((dir == 1 and c <= mid) or (dir == -1 and c >= mid))
+    [dir, watch]
+
+[d1dir, d1w] = f_tfState(dashTf1)
+[d2dir, d2w] = f_tfState(dashTf2)
+[d3dir, d3w] = f_tfState(dashTf3)
+[d4dir, d4w] = f_tfState(dashTf4)
+
+bool d1ok = timeframe.in_seconds(dashTf1) >= _chartSecs
+bool d2ok = timeframe.in_seconds(dashTf2) >= _chartSecs
+bool d3ok = timeframe.in_seconds(dashTf3) >= _chartSecs
+bool d4ok = timeframe.in_seconds(dashTf4) >= _chartSecs
+
+f_arrow(int d) => d == 1 ? "▲" : d == -1 ? "▼" : "–"
+f_arrowCol(int d) => d == 1 ? bullCol : d == -1 ? bearCol : color.new(C_TBL_FG, 55)
+
+var table mtfTbl = table.new(f_pos(mtfPos), 5, 3, bgcolor=C_TBL_BG,
+     border_color=color.new(C_TBL_FG, 70), border_width=1, frame_color=color.new(C_TBL_FG, 70), frame_width=1)
+
+f_mtfCol(int col, string tfLbl, int dir, bool watch, bool tfOk) =>
+    table.cell(mtfTbl, col, 0, tfLbl, text_color=color.new(C_TBL_FG, 0), bgcolor=color.new(#262f3d, 0), text_size=size.tiny)
+    table.cell(mtfTbl, col, 1, tfOk ? f_arrow(dir) : "n/a", text_color=tfOk ? f_arrowCol(dir) : color.new(C_TBL_FG, 55), text_size=size.tiny)
+    table.cell(mtfTbl, col, 2, tfOk and watch ? "●" : "·", text_color=tfOk and watch ? color.new(#f5c542, 0) : color.new(C_TBL_FG, 70), text_size=size.tiny)
+
+if showMtf and barstate.islast
+    table.cell(mtfTbl, 0, 0, "MTF", text_color=color.new(C_TBL_FG, 0), bgcolor=color.new(#262f3d, 0), text_size=size.tiny)
+    table.cell(mtfTbl, 0, 1, "Bias", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+    table.cell(mtfTbl, 0, 2, "Watch", text_color=color.new(C_TBL_FG, 30), text_size=size.tiny)
+    f_mtfCol(1, f_tfLabel(dashTf1), d1dir, d1w, d1ok)
+    f_mtfCol(2, f_tfLabel(dashTf2), d2dir, d2w, d2ok)
+    f_mtfCol(3, f_tfLabel(dashTf3), d3dir, d3w, d3ok)
+    f_mtfCol(4, f_tfLabel(dashTf4), d4dir, d4w, d4ok)
+
+// ═════════════════════════════════════════════════════════════════════════════
+//   ALERTS  —  rising edge of a TAKE-ready setup (A+ grade AND filters pass)
+// ═════════════════════════════════════════════════════════════════════════════
+var bool prevTake = false
+bool takeReady = isValid and tradeable and totalScore >= aPlusTh
+bool freshTake = takeReady and not prevTake
+prevTake := takeReady
+
+bool firePending   = freshTake and not barstate.isconfirmed
+bool fireConfirmed = freshTake and barstate.isconfirmed
+
+// Approaching: one confluence away (2 of 3 vetoes), rising edge, on close
+var bool prevApproach = false
+bool approaching = vetoCount == 2 and not isValid
+bool freshApproach = approaching and not prevApproach
+prevApproach := approaching
+bool fireApproach = freshApproach and barstate.isconfirmed
+
+if alertPendingOn and firePending
+    alert("A+ PENDING " + (setupDir == DIR_BULL ? "BULL" : "BEAR") + " " + trigTag
+         + " | score " + str.tostring(totalScore) + "/" + str.tostring(maxScore)
+         + " | entry "  + (na(entryPrice)  ? "?" : str.tostring(entryPrice,  format.mintick))
+         + " | stop "   + (na(stopPrice)   ? "?" : str.tostring(stopPrice,   format.mintick))
+         + " | target " + (na(targetPrice) ? "?" : str.tostring(targetPrice, format.mintick))
+         + " | RR "     + (na(rrVal)       ? "?" : str.tostring(rrVal, "#.#"))
+         + " (forming, waiting close)",
+         alert.freq_once_per_bar)
+
+if alertConfirmedOn and fireConfirmed
+    alert("A+ CONFIRMED " + (setupDir == DIR_BULL ? "BULL" : "BEAR") + " " + trigTag
+         + " | score " + str.tostring(totalScore) + "/" + str.tostring(maxScore)
+         + " | swept "  + (setupDir == DIR_BULL ? scoreSt.sweepSrcBull : scoreSt.sweepSrcBear)
+         + " | entry "  + (na(entryPrice)  ? "?" : str.tostring(entryPrice,  format.mintick))
+         + " | stop "   + (na(stopPrice)   ? "?" : str.tostring(stopPrice,   format.mintick))
+         + " | target " + (na(targetPrice) ? "?" : str.tostring(targetPrice, format.mintick))
+         + " | RR "     + (na(rrVal)       ? "?" : str.tostring(rrVal, "#.#")),
+         alert.freq_once_per_bar_close)
+
+// v2.5.1: the APPROACHING alert is now actually wired to its toggle (it was an
+// alertcondition-only stub in v2.5.0 — the input did nothing).
+if alertApproachOn and fireApproach
+    string needTxt = (v1_bias ? "" : "bias ") + (v2_sweep ? "" : "sweep ") + (v3_mss ? "" : "shift")
+    alert("A+ APPROACHING " + (setupDir == DIR_BULL ? "BULL" : setupDir == DIR_BEAR ? "BEAR" : "?")
+         + " | 2 of 3 vetoes | need: " + (needTxt == "" ? "—" : needTxt),
+         alert.freq_once_per_bar_close)
+
+// ── candle-pattern tags on the trigger bar (METADATA ONLY — not scored) ───────
+// Detected from the classic-pattern set; logged so the forward-test data can
+// show whether any of them actually improves hit rate before they earn points.
+float _patBody   = math.abs(close - open)
+float _patLoWick = math.min(open, close) - low
+float _patHiWick = high - math.max(open, close)
+bool patBullEngulf = close > open and close[1] < open[1] and close >= open[1] and open <= close[1]
+bool patBearEngulf = close < open and close[1] > open[1] and close <= open[1] and open >= close[1]
+bool patHammer     = _patBody > 0 and _patLoWick >= 2.0 * _patBody and _patHiWick <= 0.5 * _patBody
+bool patShootStar  = _patBody > 0 and _patHiWick >= 2.0 * _patBody and _patLoWick <= 0.5 * _patBody
+bool patTweezBot   = math.abs(low  - low[1])  <= 0.1 * atrFast and close > open and close[1] < open[1]
+bool patTweezTop   = math.abs(high - high[1]) <= 0.1 * atrFast and close < open and close[1] > open[1]
+string patTag = setupDir == DIR_BULL ? (patBullEngulf ? "engulfing" : patHammer ? "hammer" : patTweezBot ? "tweezer_bottom" : "none")
+              : setupDir == DIR_BEAR ? (patBearEngulf ? "engulfing" : patShootStar ? "shooting_star" : patTweezTop ? "tweezer_top" : "none")
+              : "none"
+
+// ── JSON payload for webhook logging (forward-test dataset) ───────────────────
+// v2.5.1: schema version field added — filter your analysis on "v" and never
+// mix rows across engine versions (v2.5.0 changed which HTF bar history reads).
+f_jb(bool b) => b ? "true" : "false"
+f_jn(float v) => na(v) ? "null" : str.tostring(v)
+
+if alertJsonOn and fireConfirmed
+    string js = '{"v":"2.5.1","event":"confirmed","symbol":"' + syminfo.tickerid
+         + '","tf":"' + timeframe.period
+         + '","dir":"' + (setupDir == DIR_BULL ? "bull" : "bear")
+         + '","trigger":"' + trigTag
+         + '","score":' + str.tostring(totalScore)
+         + ',"grade":"' + (totalScore >= aPlusPlusTh ? "A++" : totalScore >= aPlusTh ? "A+" : totalScore >= aThresh ? "A" : "B")
+         + '","entry":' + f_jn(entryPrice)
+         + ',"stop":' + f_jn(stopPrice)
+         + ',"target":' + f_jn(targetPrice)
+         + ',"rr":' + f_jn(rrVal)
+         + ',"swept":"' + (setupDir == DIR_BULL ? scoreSt.sweepSrcBull : scoreSt.sweepSrcBear)
+         + '","pattern":"' + patTag
+         + '","vetoes":' + str.tostring(vetoCount)
+         + ',"boosters":' + str.tostring(boosterCount)
+         + ',"sweep_bars_ago":' + (hasSweep ? str.tostring(bar_index - sweepBar) : "null")
+         + ',"at_071":' + f_jb(at071)
+         + ',"at_ote":' + f_jb(atOTE)
+         + ',"add_ok":' + f_jb(addOK)
+         + ',"components":{"bias":' + f_jb(v1_bias)
+         + ',"sweep":' + f_jb(v2_sweep)
+         + ',"mss":' + f_jb(v3_mss)
+         + ',"fvg_ob":' + f_jb(bFvgOb)
+         + ',"loc":' + f_jb(bLoc)
+         + ',"dir_boost":' + f_jb(bDir)
+         + ',"sess":' + f_jb(bSess)
+         + ',"stop_ok":' + f_jb(fStop)
+         + ',"rr_ok":' + f_jb(fRR)
+         + '},"time":' + str.tostring(time) + '}'
+    alert(js, alert.freq_once_per_bar_close)
+
+alertcondition(firePending,   "A+ Pending",   "A+ setup forming on close")
+alertcondition(fireConfirmed, "A+ Confirmed", "A+ setup confirmed")
+alertcondition(fireApproach,  "A+ Approaching", "A+ setup one confluence away")
+
+// ─── END ─────────────────────────────────────────────────────────────────────
